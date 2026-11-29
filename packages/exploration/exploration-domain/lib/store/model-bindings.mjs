@@ -19,6 +19,7 @@
  */
 import { apiError } from "../errors.mjs";
 import { getStore } from "./record-service.mjs";
+import { DEFAULT_MODEL_API_TYPE, normalizeModelApiType } from "./model-settings.mjs";
 
 const ROLES = Object.freeze(["main", "goals", "planner", "worker", "reporter", "verifier"]);
 
@@ -33,6 +34,7 @@ function viewBinding(row) {
         project_id: row.project_id,
         role: row.role,
         provider: row.provider,
+        api_type: row.api_type || DEFAULT_MODEL_API_TYPE,
         model: row.model,
         base_url: row.base_url ?? null,
         provider_label: row.provider_label ?? null,
@@ -81,6 +83,7 @@ export async function setRoleModelBinding(pctx, {
   projectId,
   role,
   provider,
+  apiType,
   model,
   baseUrl = null,
   providerLabel = null,
@@ -94,6 +97,7 @@ export async function setRoleModelBinding(pctx, {
   if (options === null || typeof options !== "object" || Array.isArray(options)) {
     throw apiError("BAD_REQUEST", "options 必须是对象");
   }
+  const normalizedApiType = apiType !== undefined ? normalizeModelApiType(apiType) : null;
   const optionsJson = JSON.stringify(options);
   const store = await getStore(pctx);
   return store.runSerial((db) => {
@@ -104,12 +108,14 @@ export async function setRoleModelBinding(pctx, {
       .prepare("SELECT * FROM role_model_bindings WHERE project_id = ? AND role = ?")
       .get(projectId, role);
     const revision = prev ? prev.revision + 1 : 1;
+    const effectiveApiType = normalizedApiType ?? prev?.api_type ?? DEFAULT_MODEL_API_TYPE;
     db.prepare(
-      `INSERT INTO role_model_bindings (project_id, role, provider, model, base_url, provider_label,
+      `INSERT INTO role_model_bindings (project_id, role, provider, api_type, model, base_url, provider_label,
          api_key_ref, options_json, revision, created_at, updated_at, updated_by)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(project_id, role) DO UPDATE SET
          provider = excluded.provider,
+         api_type = excluded.api_type,
          model = excluded.model,
          base_url = excluded.base_url,
          provider_label = excluded.provider_label,
@@ -118,7 +124,7 @@ export async function setRoleModelBinding(pctx, {
          revision = excluded.revision,
          updated_at = excluded.updated_at,
          updated_by = excluded.updated_by`,
-    ).run(projectId, role, provider, model, baseUrl, providerLabel, apiKeyRef, optionsJson, revision, now, now, actor);
+    ).run(projectId, role, provider, effectiveApiType, model, baseUrl, providerLabel, apiKeyRef, optionsJson, revision, now, now, actor);
     const row = db
       .prepare("SELECT * FROM role_model_bindings WHERE project_id = ? AND role = ?")
       .get(projectId, role);

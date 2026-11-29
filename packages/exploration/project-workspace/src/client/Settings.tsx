@@ -16,9 +16,18 @@ const ROLE_LABEL = {
   reporter: 'settings.role.reporter',
 } as const
 
+const API_TYPES = ['openai_chat', 'openai_responses', 'anthropic_messages'] as const
+type ApiType = typeof API_TYPES[number]
+const API_TYPE_LABEL = {
+  openai_chat: 'settings.field.apiType.openai_chat',
+  openai_responses: 'settings.field.apiType.openai_responses',
+  anthropic_messages: 'settings.field.apiType.anthropic_messages',
+} as const
+
 interface ModelSetting {
   role: string
   provider_label: string | null
+  api_type?: ApiType
   base_url: string
   model: string
   api_key_ref: string | null
@@ -28,6 +37,7 @@ interface ModelSetting {
 
 interface Draft {
   providerLabel: string
+  apiType: ApiType
   baseUrl: string
   model: string
   apiKey: string
@@ -92,6 +102,7 @@ export function SettingsView({
         const setting = own ?? (role === 'default' ? null : body.models.default)
         next[role] = {
           providerLabel: setting?.provider_label ?? '',
+          apiType: setting?.api_type ?? 'openai_chat',
           baseUrl: setting?.base_url ?? '',
           model: setting?.model ?? '',
           apiKey: '',
@@ -186,6 +197,7 @@ export function SettingsView({
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({
           providerLabel: draft.providerLabel || null,
+          apiType: draft.apiType,
           baseUrl: draft.baseUrl,
           model: draft.model,
           ...(draft.apiKey.trim() !== '' ? { apiKey: draft.apiKey.trim() } : {}),
@@ -300,7 +312,7 @@ export function SettingsView({
           ) : null}
           <div className={css.modelList}>
             {ROLES.map((role) => {
-              const setting = role === 'default' ? models?.default : models?.roles?.[role]
+              const setting = role === 'default' ? models?.default : models?.roles[role]
               const inherited = role !== 'default' && setting === null ? models?.default ?? null : null
               const effective = setting ?? inherited
               const draft = drafts[role]
@@ -331,9 +343,26 @@ export function SettingsView({
                           onChange={(event) =>{  patch(role, 'model', event.target.value) }} />
                       </label>
                       <label className={css.wideField}>
+                        <span>{t('settings.field.apiType')}</span>
+                        <select
+                          className={css.select ?? ''}
+                          value={draft.apiType}
+                          onChange={(event) => { patch(role, 'apiType', event.target.value) }}
+                        >
+                          {API_TYPES.map(type => (
+                            <option key={type} value={type}>{t(API_TYPE_LABEL[type])}</option>
+                          ))}
+                        </select>
+                      </label>
+                      <label className={css.wideField}>
                         <span>{t('settings.field.baseUrl')}</span>
-                        <Input className={css.input ?? ''} value={draft.baseUrl} placeholder={t('settings.field.baseUrlPlaceholder')} spellCheck={false}
-                          onChange={(event) =>{  patch(role, 'baseUrl', event.target.value) }} />
+                        <Input
+                          className={css.input ?? ''}
+                          value={draft.baseUrl}
+                          placeholder={t(draft.apiType === 'anthropic_messages' ? 'settings.field.baseUrlPlaceholderAnthropic' : 'settings.field.baseUrlPlaceholder')}
+                          spellCheck={false}
+                          onChange={(event) =>{  patch(role, 'baseUrl', event.target.value) }}
+                        />
                       </label>
                       <div className={css.wideField}>
                         <label htmlFor={`${id}-${role}-key`}>{t('settings.field.apiKey')}</label>

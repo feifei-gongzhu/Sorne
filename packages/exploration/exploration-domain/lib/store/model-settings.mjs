@@ -9,11 +9,49 @@ import { getStore } from "./record-service.mjs";
 const ROLES = Object.freeze(["main", "goals", "planner", "worker", "reporter", "verifier"]);
 const DEFAULT_SCOPE = "default";
 
+/** 支持的 LLM 接口协议类型。 */
+export const MODEL_API_TYPES = Object.freeze(["openai_chat", "openai_responses", "anthropic_messages"]);
+export const DEFAULT_MODEL_API_TYPE = "openai_chat";
+
+const API_TYPE_ALIASES = Object.freeze({
+  openai_chat: "openai_chat",
+  "openai-chat": "openai_chat",
+  openai: "openai_chat",
+  "openai-compatible": "openai_chat",
+  chat_completions: "openai_chat",
+  "chat-completions": "openai_chat",
+  "chat/completions": "openai_chat",
+  openai_responses: "openai_responses",
+  "openai-responses": "openai_responses",
+  responses: "openai_responses",
+  anthropic_messages: "anthropic_messages",
+  "anthropic-messages": "anthropic_messages",
+  anthropic: "anthropic_messages",
+  claude: "anthropic_messages",
+  messages: "anthropic_messages",
+});
+
+/** 归一化接口协议类型；空值回落默认 openai_chat，非法值显式报错。 */
+export function normalizeModelApiType(raw) {
+  if (raw === undefined || raw === null || raw === "") return DEFAULT_MODEL_API_TYPE;
+  if (typeof raw !== "string") {
+    throw apiError("BAD_REQUEST", `非法接口协议类型：${String(raw)}`, { allowed: MODEL_API_TYPES });
+  }
+  const key = raw.trim().toLowerCase();
+  if (key === "") return DEFAULT_MODEL_API_TYPE;
+  const canonical = API_TYPE_ALIASES[key];
+  if (!canonical) {
+    throw apiError("BAD_REQUEST", `不支持的接口协议类型：${raw}`, { allowed: MODEL_API_TYPES });
+  }
+  return canonical;
+}
+
 function viewSetting(row) {
   return row
     ? {
         role: row.role,
         provider_label: row.provider_label ?? null,
+        api_type: row.api_type || DEFAULT_MODEL_API_TYPE,
         base_url: row.base_url,
         model: row.model,
         api_key_ref: row.api_key_ref ?? null,
@@ -41,6 +79,7 @@ export async function listModelSettings(pctx) {
 export async function saveModelSetting(pctx, {
   role = DEFAULT_SCOPE,
   providerLabel = null,
+  apiType,
   baseUrl,
   model,
   apiKeyRef = null,
@@ -51,23 +90,26 @@ export async function saveModelSetting(pctx, {
   }
   if (!baseUrl || typeof baseUrl !== "string") throw apiError("BAD_REQUEST", "缺少 Base URL");
   if (!model || typeof model !== "string") throw apiError("BAD_REQUEST", "缺少模型名称");
+  const normalizedApiType = apiType !== undefined ? normalizeModelApiType(apiType) : null;
   const store = await getStore(pctx);
   return store.runSerial((db) => {
     const now = new Date().toISOString();
     const prev = db.prepare("SELECT * FROM model_settings WHERE role = ?").get(role);
     const revision = prev ? prev.revision + 1 : 1;
+    const effectiveApiType = normalizedApiType ?? prev?.api_type ?? DEFAULT_MODEL_API_TYPE;
     db.prepare(
-      `INSERT INTO model_settings (role, provider_label, base_url, model, api_key_ref, revision, updated_at, updated_by)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      `INSERT INTO model_settings (role, provider_label, api_type, base_url, model, api_key_ref, revision, updated_at, updated_by)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(role) DO UPDATE SET
          provider_label = excluded.provider_label,
+         api_type = excluded.api_type,
          base_url = excluded.base_url,
          model = excluded.model,
          api_key_ref = excluded.api_key_ref,
          revision = excluded.revision,
          updated_at = excluded.updated_at,
          updated_by = excluded.updated_by`,
-    ).run(role, providerLabel, baseUrl, model, apiKeyRef ?? prev?.api_key_ref ?? null, revision, now, actor);
+    ).run(role, providerLabel, effectiveApiType, baseUrl, model, apiKeyRef ?? prev?.api_key_ref ?? null, revision, now, actor);
     return viewSetting(db.prepare("SELECT * FROM model_settings WHERE role = ?").get(role));
   });
 }

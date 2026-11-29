@@ -1,15 +1,21 @@
 /**
- * 用户自配的 OpenAI 兼容通道（产品定位：不内置任何厂商账号或默认模型）。
+ * 用户自配的多协议 LLM 通道（产品定位：不内置任何厂商账号或默认模型）。
  *
  * 连接信息按「项目 + 角色」解析（provider key = `exploration:<project>:<role>`），
- * 因此四个角色可以各自指向不同 Provider / Base URL / Key / 模型；密钥只以
+ * 因此各角色可以各自指向不同协议 / Provider / Base URL / Key / 模型；密钥只以
  * dsh credentials 的引用形式出现在业务库（`api_key_ref`）。
  *
- * 只依赖 `/chat/completions` 流式协议（OpenAI 及绝大多数兼容网关、vLLM、Ollama）。
+ * 支持三种接口协议（`apiType`）：
+ *   - `openai_chat`（默认）：OpenAI Chat Completions 流式协议（`/chat/completions`）
+ *   - `openai_responses`：OpenAI Responses 流式协议（`/responses`）
+ *   - `anthropic_messages`：Anthropic Messages 流式协议（`/v1/messages` 或 `/messages`）
  */
 import { LlmAdapter, ToolCallId } from "@deepseek-ai/dsh-llm";
+import { DEFAULT_MODEL_API_TYPE, normalizeModelApiType } from "@deepseek-ai/exploration-domain/lib/store/model-settings.mjs";
 
 const ROLE_PREFIX = "exploration:";
+const ANTHROPIC_VERSION = "2023-06-01";
+const DEFAULT_ANTHROPIC_MAX_TOKENS = 4096;
 
 /** 由 provider key 解析出项目与角色。 */
 export function parseExplorationProvider(provider) {
@@ -29,7 +35,32 @@ function textOf(content) {
     .join("");
 }
 
-/** dsh 会话消息 → OpenAI chat messages。 */
+function safeJsonObject(raw) {
+  if (raw && typeof raw === "object" && !Array.isArray(raw)) return raw;
+  if (typeof raw !== "string" || raw.trim() === "") return {};
+  try {
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : { value: parsed };
+  } catch {
+    return { raw };
+  }
+}
+
+/** 按协议拼接端点 URL，兼容用户是否已带末尾路径。 */
+export function resolveEndpointUrl(baseUrl, apiType = DEFAULT_MODEL_API_TYPE) {
+  const base = String(baseUrl ?? "").replace(/\/+$/, "");
+  const normalized = normalizeModelApiType(apiType);
+  if (normalized === "openai_responses") {
+    return base.endsWith("/responses") ? base : `${base}/responses`;
+  }
+  if (normalized === "anthropic_messages") {
+    if (base.endsWith("/messages")) return base;
+    return base.endsWith("/v1") ? `${base}/messages` : `${base}/v1/messages`;
+  }
+  return base.endsWith("/chat/completions") ? base : `${base}/chat/completions`;
+}
+
+/** dsh 会话消息 → OpenAI Chat Completions messages。 */
 export function toOpenAiMessages(options) {
   const out = [];
   if (typeof options.system === "string" && options.system !== "") {
@@ -70,155 +101,627 @@ function toOpenAiTools(tools) {
   }));
 }
 
-/** 逐行读取 SSE 的 `data:` 负载。 */
-async function* readSse(body) {
+/** dsh 会话消息 → OpenAI Responses API { instructions, input }。 */
+export function toOpenAiResponsesInput(options) {
+  const systemParts = [];
+  if (typeof options.system === "string" && options.system.trim() !== "") {
+    systemParts.push(options.system);
+  }
+  const input = [];
+  for (const message of options.messages ?? []) {
+    if (message.role === "system" || message.role === "developer") {
+      const txt = textOf(message.content);
+      if (txt !== "") systemParts.push(txt);
+      continue;
+    }
+    if (message.role === "user") {
+      input.push({ role: "user", content: textOf(message.content) });
+      continue;
+    }
+    if (message.role === "assistant") {
+      const text = textOf(message.content);
+      if (text !== "") {
+        input.push({
+          type: "message",
+          role: "assistant",
+          content: [{ type: "output_text", text }],
+        });
+      }
+      for (const block of message.content ?? []) {
+        if (block?.type === "tool-call") {
+          input.push({
+            type: "function_call",
+            call_id: String(block.id),
+            name: block.name,
+            arguments: typeof block.arguments === "string" ? block.arguments : JSON.stringify(block.arguments ?? {}),
+          });
+        }
+      }
+      continue;
+    }
+    if (message.role === "tool") {
+      input.push({
+        type: "function_call_output",
+        call_id: String(message.toolCallId ?? ""),
+        output: textOf(message.content),
+      });
+    }
+  }
+  return {
+    instructions: systemParts.length > 0 ? systemParts.join("\n\n") : undefined,
+    input,
+  };
+}
+
+function toOpenAiResponsesTools(tools) {
+  return (tools ?? []).map((tool) => ({
+    type: "function",
+    name: tool.name,
+    description: tool.description,
+    parameters: tool.parameters,
+  }));
+}
+
+/** dsh 会话消息 → Anthropic Messages API { system, messages }（自动合并相邻 user/tool_result 块）。 */
+export function toAnthropicMessages(options) {
+  const systemParts = [];
+  if (typeof options.system === "string" && options.system.trim() !== "") {
+    systemParts.push(options.system);
+  }
+  const messages = [];
+  const pushMessage = (role, blocks) => {
+    if (blocks.length === 0) return;
+    const prev = messages[messages.length - 1];
+    if (prev && prev.role === role) {
+      prev.content.push(...blocks);
+    } else {
+      messages.push({ role, content: [...blocks] });
+    }
+  };
+
+  for (const message of options.messages ?? []) {
+    if (message.role === "system" || message.role === "developer") {
+      const txt = textOf(message.content);
+      if (txt !== "") systemParts.push(txt);
+      continue;
+    }
+    if (message.role === "user") {
+      const txt = textOf(message.content);
+      pushMessage("user", [{ type: "text", text: txt || " " }]);
+      continue;
+    }
+    if (message.role === "assistant") {
+      const blocks = [];
+      const text = textOf(message.content);
+      if (text !== "") blocks.push({ type: "text", text });
+      for (const block of message.content ?? []) {
+        if (block?.type === "tool-call") {
+          blocks.push({
+            type: "tool_use",
+            id: String(block.id),
+            name: block.name,
+            input: safeJsonObject(block.arguments),
+          });
+        }
+      }
+      pushMessage("assistant", blocks);
+      continue;
+    }
+    if (message.role === "tool") {
+      pushMessage("user", [
+        {
+          type: "tool_result",
+          tool_use_id: String(message.toolCallId ?? ""),
+          content: textOf(message.content),
+        },
+      ]);
+    }
+  }
+  return {
+    system: systemParts.length > 0 ? systemParts.join("\n\n") : undefined,
+    messages,
+  };
+}
+
+function toAnthropicTools(tools) {
+  return (tools ?? []).map((tool) => ({
+    name: tool.name,
+    description: tool.description ?? "",
+    input_schema: tool.parameters && typeof tool.parameters === "object"
+      ? tool.parameters
+      : { type: "object", properties: {} },
+  }));
+}
+
+/** 构造连接测试请求（按协议生成最小非流式 ping 请求）。 */
+export function buildTestConnectionRequest({ baseUrl, apiKey, model, apiType = DEFAULT_MODEL_API_TYPE }) {
+  const normalized = normalizeModelApiType(apiType);
+  const url = resolveEndpointUrl(baseUrl, normalized);
+  if (normalized === "anthropic_messages") {
+    return {
+      url,
+      headers: {
+        "content-type": "application/json",
+        "x-api-key": apiKey,
+        "anthropic-version": ANTHROPIC_VERSION,
+      },
+      body: {
+        model,
+        max_tokens: 1,
+        messages: [{ role: "user", content: "ping" }],
+      },
+    };
+  }
+  if (normalized === "openai_responses") {
+    return {
+      url,
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${apiKey}`,
+      },
+      body: {
+        model,
+        input: "ping",
+        max_output_tokens: 16,
+        stream: false,
+      },
+    };
+  }
+  return {
+    url,
+    headers: {
+      "content-type": "application/json",
+      authorization: `Bearer ${apiKey}`,
+    },
+    body: {
+      model,
+      messages: [{ role: "user", content: "ping" }],
+      max_tokens: 1,
+      stream: false,
+    },
+  };
+}
+
+/** 逐事件读取 SSE 流，返回 `{ event, data }`。 */
+async function* readSseEvents(body) {
   const decoder = new TextDecoder();
   let buffer = "";
+  let currentEvent = null;
+  let dataLines = [];
+
+  const flush = () => {
+    if (dataLines.length === 0) {
+      currentEvent = null;
+      return null;
+    }
+    const payload = { event: currentEvent, data: dataLines.join("\n") };
+    currentEvent = null;
+    dataLines = [];
+    return payload;
+  };
+
   for await (const chunk of body) {
     buffer += decoder.decode(chunk, { stream: true });
     let index = buffer.indexOf("\n");
     while (index >= 0) {
-      const line = buffer.slice(0, index).trim();
+      const line = buffer.slice(0, index).replace(/\r$/, "");
       buffer = buffer.slice(index + 1);
-      if (line.startsWith("data:")) yield line.slice(5).trim();
+      if (line === "") {
+        const evt = flush();
+        if (evt) yield evt;
+      } else if (line.startsWith("event:")) {
+        currentEvent = line.slice(6).trim();
+      } else if (line.startsWith("data:")) {
+        dataLines.push(line.slice(5).trimStart());
+      }
       index = buffer.indexOf("\n");
     }
   }
-  const tail = buffer.trim();
-  if (tail.startsWith("data:")) yield tail.slice(5).trim();
+  const rest = buffer.replace(/\r$/, "");
+  if (rest.startsWith("data:")) dataLines.push(rest.slice(5).trimStart());
+  const trailing = flush();
+  if (trailing) yield trailing;
+}
+
+function makeProviderError(message, { code = "provider_error", status } = {}) {
+  const error = new Error(message);
+  error.name = "ProviderError";
+  error.code = code;
+  if (status !== undefined) error.status = status;
+  return error;
+}
+
+async function fetchStream(url, headers, body, signal) {
+  let response;
+  try {
+    response = await fetch(url, {
+      method: "POST",
+      headers,
+      body: JSON.stringify(body),
+      signal,
+    });
+  } catch (cause) {
+    throw makeProviderError(`provider 连接失败：${cause?.message ?? String(cause)}`, { code: "provider_error" });
+  }
+  if (!response.ok) {
+    const detail = await response.text().catch(() => "");
+    const code = response.status === 429
+      ? "rate_limit"
+      : response.status === 401 || response.status === 403
+        ? "auth_error"
+        : response.status >= 500
+          ? "provider_error"
+          : "target_error";
+    throw makeProviderError(`provider ${response.status}: ${detail.slice(0, 400)}`, { code, status: response.status });
+  }
+  if (response.body === null) {
+    throw makeProviderError("provider returned no body", { code: "provider_error" });
+  }
+  return response.body;
+}
+
+async function* streamOpenAiChat(connection, options) {
+  const url = resolveEndpointUrl(connection.baseUrl, "openai_chat");
+  const body = {
+    model: options.model,
+    stream: true,
+    messages: toOpenAiMessages(options),
+    ...(options.temperature !== undefined ? { temperature: options.temperature } : {}),
+    ...(options.maxTokens !== undefined ? { max_tokens: options.maxTokens } : {}),
+    ...(options.stop !== undefined ? { stop: options.stop } : {}),
+  };
+  const tools = toOpenAiTools(options.tools);
+  if (tools.length > 0) body.tools = tools;
+
+  const streamBody = await fetchStream(
+    url,
+    {
+      "content-type": "application/json",
+      authorization: `Bearer ${connection.apiKey}`,
+    },
+    body,
+    options.signal,
+  );
+
+  let blockIndex = 0;
+  let textIndex = -1;
+  let text = "";
+  const calls = new Map();
+  let finish = "stop";
+
+  for await (const { data } of readSseEvents(streamBody)) {
+    if (data === "" || data === "[DONE]") continue;
+    let parsed;
+    try { parsed = JSON.parse(data); } catch { continue; }
+    const choice = parsed.choices?.[0];
+    if (choice?.finish_reason) finish = choice.finish_reason;
+    const delta = choice?.delta ?? {};
+
+    if (typeof delta.content === "string" && delta.content !== "") {
+      if (textIndex < 0) {
+        textIndex = blockIndex++;
+        yield { type: "block-start", index: textIndex, blockType: "text" };
+      }
+      text += delta.content;
+      yield { type: "text-delta", index: textIndex, text: delta.content };
+    }
+
+    for (const toolCall of delta.tool_calls ?? []) {
+      const key = toolCall.index ?? 0;
+      let entry = calls.get(key);
+      if (!entry) {
+        entry = { id: String(toolCall.id ?? `call-${key}`), name: toolCall.function?.name ?? "", arguments: "", index: blockIndex++ };
+        calls.set(key, entry);
+        yield { type: "block-start", index: entry.index, blockType: "tool-call" };
+      }
+      if (typeof toolCall.function?.name === "string" && entry.name === "") entry.name = toolCall.function.name;
+      const deltaText = typeof toolCall.function?.arguments === "string" ? toolCall.function.arguments : "";
+      if (deltaText !== "") entry.arguments += deltaText;
+      yield { type: "tool-call-delta", index: entry.index, id: ToolCallId(entry.id), name: entry.name, argumentsDelta: deltaText };
+    }
+
+    if (parsed.usage) {
+      yield {
+        type: "usage",
+        usage: {
+          inputTokens: Number(parsed.usage.prompt_tokens ?? 0),
+          outputTokens: Number(parsed.usage.completion_tokens ?? 0),
+        },
+      };
+    }
+  }
+
+  if (textIndex >= 0) {
+    yield { type: "block-end", index: textIndex, block: { type: "text", text } };
+  }
+  for (const entry of calls.values()) {
+    yield {
+      type: "block-end",
+      index: entry.index,
+      block: { type: "tool-call", id: ToolCallId(entry.id), name: entry.name, arguments: entry.arguments },
+    };
+  }
+  yield {
+    type: "finish",
+    reason: calls.size > 0 || finish === "tool_calls"
+      ? { kind: "tool-calls" }
+      : finish === "length" ? { kind: "max-tokens" } : { kind: "stop" },
+  };
+}
+
+async function* streamOpenAiResponses(connection, options) {
+  const url = resolveEndpointUrl(connection.baseUrl, "openai_responses");
+  const { instructions, input } = toOpenAiResponsesInput(options);
+  const body = {
+    model: options.model,
+    stream: true,
+    input,
+    ...(instructions ? { instructions } : {}),
+    ...(options.temperature !== undefined ? { temperature: options.temperature } : {}),
+    ...(options.maxTokens !== undefined ? { max_output_tokens: options.maxTokens } : {}),
+  };
+  const tools = toOpenAiResponsesTools(options.tools);
+  if (tools.length > 0) body.tools = tools;
+
+  const streamBody = await fetchStream(
+    url,
+    {
+      "content-type": "application/json",
+      authorization: `Bearer ${connection.apiKey}`,
+    },
+    body,
+    options.signal,
+  );
+
+  let blockIndex = 0;
+  let textIndex = -1;
+  let text = "";
+  const calls = new Map(); // item_id or output_index → entry
+  const callOrder = [];
+  let finishKind = "stop";
+
+  for await (const { event, data } of readSseEvents(streamBody)) {
+    if (data === "" || data === "[DONE]") continue;
+    let parsed;
+    try { parsed = JSON.parse(data); } catch { continue; }
+    const type = parsed.type || event || "";
+
+    if (type === "response.output_text.delta" && typeof parsed.delta === "string" && parsed.delta !== "") {
+      if (textIndex < 0) {
+        textIndex = blockIndex++;
+        yield { type: "block-start", index: textIndex, blockType: "text" };
+      }
+      text += parsed.delta;
+      yield { type: "text-delta", index: textIndex, text: parsed.delta };
+      continue;
+    }
+
+    if (type === "response.output_item.added" && parsed.item?.type === "function_call") {
+      const item = parsed.item;
+      const key = item.id || `out-${parsed.output_index ?? callOrder.length}`;
+      const entry = {
+        id: String(item.call_id || item.id || `call-${callOrder.length}`),
+        name: String(item.name ?? ""),
+        arguments: "",
+        index: blockIndex++,
+      };
+      calls.set(key, entry);
+      if (parsed.output_index !== undefined) calls.set(`idx:${parsed.output_index}`, entry);
+      callOrder.push(entry);
+      yield { type: "block-start", index: entry.index, blockType: "tool-call" };
+      continue;
+    }
+
+    if (type === "response.function_call_arguments.delta") {
+      const entry = calls.get(parsed.item_id) ?? calls.get(`idx:${parsed.output_index}`);
+      if (entry) {
+        const deltaText = typeof parsed.delta === "string" ? parsed.delta : "";
+        if (deltaText !== "") {
+          entry.arguments += deltaText;
+          yield { type: "tool-call-delta", index: entry.index, id: ToolCallId(entry.id), name: entry.name, argumentsDelta: deltaText };
+        }
+      }
+      continue;
+    }
+
+    if (type === "response.function_call_arguments.done") {
+      const entry = calls.get(parsed.item_id) ?? calls.get(`idx:${parsed.output_index}`);
+      if (entry && entry.arguments === "" && typeof parsed.arguments === "string") {
+        entry.arguments = parsed.arguments;
+        yield { type: "tool-call-delta", index: entry.index, id: ToolCallId(entry.id), name: entry.name, argumentsDelta: parsed.arguments };
+      }
+      continue;
+    }
+
+    if (type === "response.completed" || type === "response.incomplete") {
+      const resp = parsed.response ?? {};
+      if (resp.usage) {
+        yield {
+          type: "usage",
+          usage: {
+            inputTokens: Number(resp.usage.input_tokens ?? 0),
+            outputTokens: Number(resp.usage.output_tokens ?? 0),
+          },
+        };
+      }
+      if (resp.status === "incomplete" && resp.incomplete_details?.reason === "max_output_tokens") {
+        finishKind = "max-tokens";
+      }
+      continue;
+    }
+
+    if (type === "response.failed" || type === "error") {
+      const msg = parsed.response?.error?.message || parsed.error?.message || parsed.message || "OpenAI Responses error";
+      throw makeProviderError(msg, { code: "provider_error" });
+    }
+  }
+
+  if (textIndex >= 0) {
+    yield { type: "block-end", index: textIndex, block: { type: "text", text } };
+  }
+  for (const entry of callOrder) {
+    yield {
+      type: "block-end",
+      index: entry.index,
+      block: { type: "tool-call", id: ToolCallId(entry.id), name: entry.name, arguments: entry.arguments },
+    };
+  }
+  yield {
+    type: "finish",
+    reason: callOrder.length > 0 ? { kind: "tool-calls" } : { kind: finishKind },
+  };
+}
+
+async function* streamAnthropicMessages(connection, options) {
+  const url = resolveEndpointUrl(connection.baseUrl, "anthropic_messages");
+  const { system, messages } = toAnthropicMessages(options);
+  const body = {
+    model: options.model,
+    max_tokens: options.maxTokens ?? DEFAULT_ANTHROPIC_MAX_TOKENS,
+    stream: true,
+    messages,
+    ...(system ? { system } : {}),
+    ...(options.temperature !== undefined ? { temperature: options.temperature } : {}),
+    ...(Array.isArray(options.stop) && options.stop.length > 0 ? { stop_sequences: options.stop } : {}),
+  };
+  const tools = toAnthropicTools(options.tools);
+  if (tools.length > 0) body.tools = tools;
+
+  const streamBody = await fetchStream(
+    url,
+    {
+      "content-type": "application/json",
+      "x-api-key": connection.apiKey,
+      "anthropic-version": ANTHROPIC_VERSION,
+    },
+    body,
+    options.signal,
+  );
+
+  let blockIndex = 0;
+  const blocks = new Map(); // anthropic content_block index → state
+  let inputTokens = 0;
+  let outputTokens = 0;
+  let stopReason = "end_turn";
+  let hasToolCalls = false;
+
+  for await (const { event, data } of readSseEvents(streamBody)) {
+    if (data === "" || data === "[DONE]") continue;
+    let parsed;
+    try { parsed = JSON.parse(data); } catch { continue; }
+    const type = parsed.type || event || "";
+
+    if (type === "message_start") {
+      if (parsed.message?.usage?.input_tokens !== undefined) {
+        inputTokens = Number(parsed.message.usage.input_tokens);
+      }
+      continue;
+    }
+
+    if (type === "content_block_start") {
+      const idx = parsed.index ?? blocks.size;
+      const cb = parsed.content_block ?? {};
+      if (cb.type === "text") {
+        const entry = { kind: "text", index: blockIndex++, text: typeof cb.text === "string" ? cb.text : "" };
+        blocks.set(idx, entry);
+        yield { type: "block-start", index: entry.index, blockType: "text" };
+        if (entry.text !== "") yield { type: "text-delta", index: entry.index, text: entry.text };
+      } else if (cb.type === "tool_use") {
+        hasToolCalls = true;
+        const entry = {
+          kind: "tool-call",
+          index: blockIndex++,
+          id: String(cb.id ?? `toolu_${idx}`),
+          name: String(cb.name ?? ""),
+          arguments: "",
+        };
+        blocks.set(idx, entry);
+        yield { type: "block-start", index: entry.index, blockType: "tool-call" };
+      }
+      continue;
+    }
+
+    if (type === "content_block_delta") {
+      const entry = blocks.get(parsed.index);
+      const delta = parsed.delta ?? {};
+      if (!entry) continue;
+      if (entry.kind === "text" && delta.type === "text_delta" && typeof delta.text === "string" && delta.text !== "") {
+        entry.text += delta.text;
+        yield { type: "text-delta", index: entry.index, text: delta.text };
+      } else if (entry.kind === "tool-call" && delta.type === "input_json_delta" && typeof delta.partial_json === "string") {
+        entry.arguments += delta.partial_json;
+        yield {
+          type: "tool-call-delta",
+          index: entry.index,
+          id: ToolCallId(entry.id),
+          name: entry.name,
+          argumentsDelta: delta.partial_json,
+        };
+      }
+      continue;
+    }
+
+    if (type === "message_delta") {
+      if (parsed.delta?.stop_reason) stopReason = parsed.delta.stop_reason;
+      if (parsed.usage?.output_tokens !== undefined) outputTokens = Number(parsed.usage.output_tokens);
+      continue;
+    }
+
+    if (type === "error") {
+      const msg = parsed.error?.message || parsed.message || "Anthropic Messages error";
+      throw makeProviderError(msg, { code: "provider_error" });
+    }
+  }
+
+  if (inputTokens > 0 || outputTokens > 0) {
+    yield { type: "usage", usage: { inputTokens, outputTokens } };
+  }
+  for (const entry of blocks.values()) {
+    if (entry.kind === "text") {
+      yield { type: "block-end", index: entry.index, block: { type: "text", text: entry.text } };
+    } else if (entry.kind === "tool-call") {
+      yield {
+        type: "block-end",
+        index: entry.index,
+        block: { type: "tool-call", id: ToolCallId(entry.id), name: entry.name, arguments: entry.arguments || "{}" },
+      };
+    }
+  }
+  yield {
+    type: "finish",
+    reason: hasToolCalls || stopReason === "tool_use"
+      ? { kind: "tool-calls" }
+      : stopReason === "max_tokens" ? { kind: "max-tokens" } : { kind: "stop" },
+  };
 }
 
 /**
- * @param {{ resolveConnection: (provider: string) => Promise<{ baseUrl: string, apiKey: string, label?: string }> }} input
+ * 构造 exploration 专用的多协议 LlmAdapter。
+ *
+ * @param {object} deps
+ * @param {(providerKey: string) => Promise<{ baseUrl: string, apiKey: string, apiType?: string, label?: string }>} deps.resolveConnection
  */
 export function createOpenAiCompatibleAdapter({ resolveConnection }) {
-  /** provider → 显示名缓存（providerInfo 必须同步返回，宿主在注册时同步校验）。 */
   const labels = new Map();
 
   class OpenAiCompatibleAdapter extends LlmAdapter {
-    /**
-     * 同步元数据：宿主 registerAdapter 会同步读取 id/name 并校验，
-     * 返回 Promise 会直接判为 INVALID_ADAPTER（实测症状）。
-     */
-    providerInfo(provider) {
-      return { id: provider, name: labels.get(provider) ?? "自定义 Provider" };
-    }
-
-    async resolveModel(provider, model) {
-      return { provider, id: model, name: model };
+    displayName(provider) {
+      return labels.get(provider) ?? "自定义模型通道";
     }
 
     async *stream(options) {
       const connection = await resolveConnection(options.provider);
       if (connection.label) labels.set(options.provider, connection.label);
-      const url = `${connection.baseUrl.replace(/\/+$/, "")}/chat/completions`;
-      const body = {
-        model: options.model,
-        stream: true,
-        messages: toOpenAiMessages(options),
-        ...(options.temperature !== undefined ? { temperature: options.temperature } : {}),
-        ...(options.maxTokens !== undefined ? { max_tokens: options.maxTokens } : {}),
-        ...(options.stop !== undefined ? { stop: options.stop } : {}),
-      };
-      const tools = toOpenAiTools(options.tools);
-      if (tools.length > 0) body.tools = tools;
-
-      let response;
-      try {
-        response = await fetch(url, {
-          method: "POST",
-          headers: {
-            "content-type": "application/json",
-            authorization: `Bearer ${connection.apiKey}`,
-          },
-          body: JSON.stringify(body),
-          signal: options.signal,
-        });
-      } catch (cause) {
-        // 网络层失败属于 provider 域：不消耗方向预算，交由退避/探测恢复。
-        const error = new Error(`provider 连接失败：${cause?.message ?? String(cause)}`);
-        error.name = "ProviderError";
-        error.code = "provider_error";
-        throw error;
+      const apiType = normalizeModelApiType(connection.apiType);
+      if (apiType === "openai_responses") {
+        yield* streamOpenAiResponses(connection, options);
+        return;
       }
-      if (!response.ok) {
-        const detail = await response.text().catch(() => "");
-        const error = new Error(`provider ${response.status}: ${detail.slice(0, 400)}`);
-        error.name = "ProviderError";
-        error.status = response.status;
-        error.code = response.status === 429 ? "rate_limit" : response.status >= 500 ? "provider_error" : "target_error";
-        throw error;
+      if (apiType === "anthropic_messages") {
+        yield* streamAnthropicMessages(connection, options);
+        return;
       }
-      if (response.body === null) {
-        const error = new Error("provider returned no body");
-        error.code = "provider_error";
-        throw error;
-      }
-
-      let blockIndex = 0;
-      let textIndex = -1;
-      let text = "";
-      const calls = new Map(); // provider index → { id, name, arguments }
-      let finish = "stop";
-
-      for await (const payload of readSse(response.body)) {
-        if (payload === "" || payload === "[DONE]") continue;
-        let parsed;
-        try { parsed = JSON.parse(payload); } catch { continue; }
-        const choice = parsed.choices?.[0];
-        if (choice?.finish_reason) finish = choice.finish_reason;
-        const delta = choice?.delta ?? {};
-
-        if (typeof delta.content === "string" && delta.content !== "") {
-          if (textIndex < 0) {
-            textIndex = blockIndex++;
-            yield { type: "block-start", index: textIndex, blockType: "text" };
-          }
-          text += delta.content;
-          yield { type: "text-delta", index: textIndex, text: delta.content };
-        }
-
-        for (const toolCall of delta.tool_calls ?? []) {
-          const key = toolCall.index ?? 0;
-          let entry = calls.get(key);
-          if (!entry) {
-            entry = { id: String(toolCall.id ?? `call-${key}`), name: toolCall.function?.name ?? "", arguments: "", index: blockIndex++ };
-            calls.set(key, entry);
-            yield { type: "block-start", index: entry.index, blockType: "tool-call" };
-          }
-          if (typeof toolCall.function?.name === "string" && entry.name === "") entry.name = toolCall.function.name;
-          const deltaText = typeof toolCall.function?.arguments === "string" ? toolCall.function.arguments : "";
-          if (deltaText !== "") entry.arguments += deltaText;
-          yield { type: "tool-call-delta", index: entry.index, id: ToolCallId(entry.id), name: entry.name, argumentsDelta: deltaText };
-        }
-
-        if (parsed.usage) {
-          yield {
-            type: "usage",
-            usage: {
-              inputTokens: Number(parsed.usage.prompt_tokens ?? 0),
-              outputTokens: Number(parsed.usage.completion_tokens ?? 0),
-            },
-          };
-        }
-      }
-
-      if (textIndex >= 0) {
-        yield { type: "block-end", index: textIndex, block: { type: "text", text } };
-      }
-      for (const entry of calls.values()) {
-        yield {
-          type: "block-end",
-          index: entry.index,
-          block: { type: "tool-call", id: ToolCallId(entry.id), name: entry.name, arguments: entry.arguments },
-        };
-      }
-      yield {
-        type: "finish",
-        reason: calls.size > 0 || finish === "tool_calls"
-          ? { kind: "tool-calls" }
-          : finish === "length" ? { kind: "max-tokens" } : { kind: "stop" },
-      };
+      yield* streamOpenAiChat(connection, options);
     }
   }
 

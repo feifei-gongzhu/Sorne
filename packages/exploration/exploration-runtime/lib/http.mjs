@@ -1339,6 +1339,7 @@ export async function handleExplorationRequest({ service, api, method, pathname,
       const saved = await saveModelSetting(service.pctx, {
         role,
         providerLabel: typeof body.providerLabel === "string" ? body.providerLabel : null,
+        apiType: body.apiType ?? body.api_type,
         baseUrl,
         model,
         apiKeyRef,

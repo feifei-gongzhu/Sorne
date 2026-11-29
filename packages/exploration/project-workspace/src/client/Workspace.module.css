@@ -669,7 +669,9 @@
 .msgCard {
   display: inline-flex;
   width: fit-content;
+  min-width: 0;
   max-width: min(100%, 78%);
+  box-sizing: border-box;
   flex-direction: column;
   padding: 9px 13px;
   border: 1px solid var(--wb-border);
@@ -739,7 +741,15 @@
 /* ── 紧凑胶囊附件卡（Compact Accordion Pill） ───────────────
    收起态固定 36px 高：一行说完「是什么 · 多少字 · 耗时 · 点开」。
    展开态才渲染正文，右上角常驻复制/收起。 */
-.attachWrap { display: flex; flex-direction: column; align-items: flex-start; margin-top: 7px; max-width: 100%; }
+.attachWrap {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  margin-top: 7px;
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
+}
 
 .attachPill {
   display: inline-flex;
@@ -796,6 +806,10 @@
 
 .attachBody {
   margin-top: 6px;
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
   border: 1px solid var(--wb-border);
   border-radius: var(--dsw-radius-md);
   background: var(--wb-canvas);
@@ -866,6 +880,10 @@
 
 /* 报告 Markdown：表格/标题/代码块都要有可读版式，并允许长表格横向滚动 */
 .attachMarkdown {
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
   max-height: 520px;
   overflow: auto;
   padding: 14px 16px;

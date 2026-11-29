@@ -31,7 +31,11 @@ import { NativeAgentAdapter } from "./adapter/native-agent-adapter.mjs";
 import { createScheduler } from "./scheduler.mjs";
 import { createProjectApi } from "./api.mjs";
 import { createDriver } from "./driver.mjs";
-import { createOpenAiCompatibleAdapter, parseExplorationProvider } from "./llm/openai-compatible.mjs";
+import {
+  buildTestConnectionRequest,
+  createOpenAiCompatibleAdapter,
+  parseExplorationProvider,
+} from "./llm/openai-compatible.mjs";
 import { getRoleModelBinding } from "@deepseek-ai/exploration-domain/lib/store/model-bindings.mjs";
 import { resolveModelSetting } from "@deepseek-ai/exploration-domain/lib/store/model-settings.mjs";
 import { credentialRef } from "@deepseek-ai/dsh-credentials";
@@ -92,12 +96,14 @@ export function apply(ctx, config = {}) {
     let baseUrl = binding?.base_url ?? null;
     let apiKeyRef = binding?.api_key_ref ?? null;
     let label = binding?.provider_label ?? null;
+    let apiType = binding?.api_type ?? null;
     if (!baseUrl) {
       const resolvedSetting = await resolveModelSetting(service.pctx, { role: parsed.role });
       if (resolvedSetting) {
         baseUrl = resolvedSetting.setting.base_url;
         apiKeyRef = apiKeyRef ?? resolvedSetting.setting.api_key_ref;
         label = label ?? resolvedSetting.setting.provider_label;
+        apiType = apiType ?? resolvedSetting.setting.api_type;
       }
     }
     if (!baseUrl) {
@@ -118,7 +124,7 @@ export function apply(ctx, config = {}) {
       error.code = "auth_error";
       throw error;
     }
-    return { baseUrl, apiKey, label: label ?? undefined };
+    return { baseUrl, apiKey, apiType: apiType ?? "openai_chat", label: label ?? undefined };
   };
   const llmAdapter = createOpenAiCompatibleAdapter({ resolveConnection });
   service.llmAdapter = llmAdapter;
@@ -156,15 +162,16 @@ export function apply(ctx, config = {}) {
     if (!apiKey) return { ok: false, code: "auth_error", message: "未配置可用的 API Key" };
     const started = Date.now();
     try {
-      const response = await fetch(`${setting.base_url.replace(/\/+$/, "")}/chat/completions`, {
+      const req = buildTestConnectionRequest({
+        baseUrl: setting.base_url,
+        apiKey,
+        model: setting.model,
+        apiType: setting.api_type,
+      });
+      const response = await fetch(req.url, {
         method: "POST",
-        headers: { "content-type": "application/json", authorization: `Bearer ${apiKey}` },
-        body: JSON.stringify({
-          model: setting.model,
-          messages: [{ role: "user", content: "ping" }],
-          max_tokens: 1,
-          stream: false,
-        }),
+        headers: req.headers,
+        body: JSON.stringify(req.body),
         signal: AbortSignal.timeout(10_000),
       });
       const latencyMs = Date.now() - started;
@@ -183,6 +190,7 @@ export function apply(ctx, config = {}) {
         status: response.status,
         latency_ms: latencyMs,
         model: setting.model,
+        api_type: setting.api_type ?? "openai_chat",
         label: setting.provider_label ?? null,
       };
     } catch (error) {
