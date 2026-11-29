@@ -1,0 +1,175 @@
+# Sorne exploration role presets: five `@deepseek-ai/dsh-agent-preset`
+# declarations (ARTEX 同构角色链 main / goals / planner / worker / reporter).
+# Each preset mounts one role plugin (the runtime package's role-* subpath),
+# which applies on the preset scope and gives joining agents the role prompt
+# (deployment:persona-prefix shadow), the role tool catalog, and the shared
+# tool surface. The business runtime row lives in the dsh-base bundle.
+#
+# 工具面与 ARTEX 对齐（用户明确要求「完全按照 ARTEX 的操作」）：ARTEX 的 agent
+# 原生拥有 SDK 的 Bash / Read / Write / Edit / Glob / Grep（见 ARTEX
+# agent/toolcatalog.go 注释「刻意不含 SDK 通用工具」），只有 artex 自己的领域
+# 工具进 DB 目录。这里同样给探索角色挂上 Bash + fs + fs-search + jobs + todo：
+#   - Bash 是 recon 的主执行面（curl/nmap/dig/sqlmap/playwright 都在子进程里）；
+#   - fs 工具让 worker 能把抓到的源码/字典落盘并在后续回合读回；
+#   - todo 工具给 planner 跨轮规划清单、给 worker 会话内清单（ARTEX 同名用法）。
+# 写盘边界仍由 sandbox-policy 的 workspace 决定（base 行的 mode/workspaceRoot），
+# 命令的目标面由 gateway 的 toolGateway 记录 + 代理层留痕，两者不在这里放宽。
+- insert:
+    - id: preset-exploration-main
+      name: '@deepseek-ai/dsh-agent-preset'
+      config:
+        id: exploration-main
+        name: Exploration main
+        order: 108
+        plugins:
+          - name: '@deepseek-ai/exploration-runtime/role-main'
+          - id: tool-web
+            name: '@deepseek-ai/dsh-tool-web'
+            config:
+              fetch: true
+              searchTimeoutMs: 60000
+          - id: tool-bash
+            name: '@deepseek-ai/dsh-tool-bash'
+            disabled: !!js process.platform === 'win32'
+          - id: tool-pwsh
+            name: '@deepseek-ai/dsh-tool-pwsh'
+            disabled: !!js process.platform !== 'win32'
+          - id: tool-fs
+            name: '@deepseek-ai/dsh-tool-fs'
+            config:
+              applyPatch: false
+          - id: tool-fs-search
+            name: '@deepseek-ai/dsh-tool-fs-search'
+            config:
+              sampleOverCapGlobResults: false
+          - id: tool-jobs
+            name: '@deepseek-ai/dsh-tool-jobs'
+          - id: tool-todo
+            name: '@deepseek-ai/dsh-tool-todo'
+            config:
+              allowParallelInProgress: true
+
+    - id: preset-exploration-goals
+      name: '@deepseek-ai/dsh-agent-preset'
+      config:
+        id: exploration-goals
+        name: Exploration goals
+        order: 109
+        plugins:
+          - name: '@deepseek-ai/exploration-runtime/role-goals'
+          - id: tool-web
+            name: '@deepseek-ai/dsh-tool-web'
+            config:
+              fetch: true
+              searchTimeoutMs: 60000
+          # goals 只做目标拆解，不需要执行面；保留联网查产品资料的能力。
+          - id: tool-fs-search
+            name: '@deepseek-ai/dsh-tool-fs-search'
+            config:
+              sampleOverCapGlobResults: false
+          - id: tool-todo
+            name: '@deepseek-ai/dsh-tool-todo'
+            config:
+              allowParallelInProgress: true
+
+    - id: preset-exploration-planner
+      name: '@deepseek-ai/dsh-agent-preset'
+      config:
+        id: exploration-planner
+        name: Exploration planner
+        order: 110
+        plugins:
+          - name: '@deepseek-ai/exploration-runtime/role-planner'
+          - id: tool-web
+            name: '@deepseek-ai/dsh-tool-web'
+            config:
+              fetch: true
+              searchTimeoutMs: 60000
+          # ARTEX planner 拥有 Bash：开局少量只读探测（curl 看首页/指纹）由其提示词
+          # 明确授权，且被硬性限次（≤3 次）。工具在不在决定提示词可不可执行。
+          - id: tool-bash
+            name: '@deepseek-ai/dsh-tool-bash'
+            disabled: !!js process.platform === 'win32'
+          - id: tool-pwsh
+            name: '@deepseek-ai/dsh-tool-pwsh'
+            disabled: !!js process.platform !== 'win32'
+          - id: tool-fs
+            name: '@deepseek-ai/dsh-tool-fs'
+            config:
+              applyPatch: false
+          - id: tool-fs-search
+            name: '@deepseek-ai/dsh-tool-fs-search'
+            config:
+              sampleOverCapGlobResults: false
+          - id: tool-jobs
+            name: '@deepseek-ai/dsh-tool-jobs'
+          # planner 的 todo_write 就是 ARTEX 的「跨唤醒共享规划待办」载体：
+          # 每个唤醒是全新会话，待办由 runtime 侧的持久 store 注入/回读。
+          - id: tool-todo
+            name: '@deepseek-ai/dsh-tool-todo'
+            config:
+              allowParallelInProgress: false
+
+    - id: preset-exploration-worker
+      name: '@deepseek-ai/dsh-agent-preset'
+      config:
+        id: exploration-worker
+        name: Exploration worker
+        order: 112
+        plugins:
+          - name: '@deepseek-ai/exploration-runtime/role-worker'
+          - id: tool-web
+            name: '@deepseek-ai/dsh-tool-web'
+            config:
+              fetch: true
+              searchTimeoutMs: 60000
+          # worker 的执行面：ARTEX worker 靠 Bash 跑 curl/nmap/sqlmap/playwright，
+          # 靠 Read/Write 落盘与回读源码；只给 http_request 时深水区（端口、二进制、
+          # 批量爆破）完全够不到——这是 PRJ-0011 打不下 OA 的直接原因。
+          - id: tool-bash
+            name: '@deepseek-ai/dsh-tool-bash'
+            disabled: !!js process.platform === 'win32'
+          - id: tool-pwsh
+            name: '@deepseek-ai/dsh-tool-pwsh'
+            disabled: !!js process.platform !== 'win32'
+          - id: tool-fs
+            name: '@deepseek-ai/dsh-tool-fs'
+            config:
+              applyPatch: false
+          - id: tool-fs-search
+            name: '@deepseek-ai/dsh-tool-fs-search'
+            config:
+              sampleOverCapGlobResults: false
+          - id: tool-jobs
+            name: '@deepseek-ai/dsh-tool-jobs'
+          # worker 的 todo 是会话级临时清单（ARTEX: actool.NewTodoStore()，退出即丢）。
+          - id: tool-todo
+            name: '@deepseek-ai/dsh-tool-todo'
+            config:
+              allowParallelInProgress: true
+
+    - id: preset-exploration-reporter
+      name: '@deepseek-ai/dsh-agent-preset'
+      config:
+        id: exploration-reporter
+        name: Exploration reporter
+        order: 113
+        plugins:
+          - name: '@deepseek-ai/exploration-runtime/role-reporter'
+          - id: tool-web
+            name: '@deepseek-ai/dsh-tool-web'
+            config:
+              fetch: true
+              searchTimeoutMs: 60000
+          # 报告撰写需要读材料、按需复现一次（ARTEX reporter 同样有 Bash/Read）。
+          - id: tool-bash
+            name: '@deepseek-ai/dsh-tool-bash'
+            disabled: !!js process.platform === 'win32'
+          - id: tool-fs
+            name: '@deepseek-ai/dsh-tool-fs'
+            config:
+              applyPatch: false
+          - id: tool-fs-search
+            name: '@deepseek-ai/dsh-tool-fs-search'
+            config:
+              sampleOverCapGlobResults: false

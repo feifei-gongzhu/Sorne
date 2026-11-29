@@ -1,0 +1,40 @@
+{
+  "name": "@deepseek-ai/exploration-domain",
+  "description": "Sorne exploration domain layer ported to the dsh workspace: SQLite base over node:sqlite, migrations 0001-0014, and the controlled serial write service",
+  "version": "0.2.2-rc.1",
+  "publishConfig": {
+    "access": "public"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/deepseek-ai/deepseek-harness.git",
+    "directory": "packages/exploration/exploration-domain"
+  },
+  "license": "MIT",
+  "type": "module",
+  "main": "./lib/db.mjs",
+  "exports": {
+    ".": "./lib/db.mjs",
+    "./index.mjs": "./index.mjs",
+    "./lib/store/*.mjs": "./lib/store/*.mjs",
+    "./package.json": "./package.json",
+    "./lib/db.mjs": "./lib/db.mjs",
+    "./lib/errors.mjs": "./lib/errors.mjs"
+  },
+  "files": [
+    "index.mjs",
+    "lib/**/*.mjs"
+  ],
+  "engines": {
+    "node": ">=22.5.0"
+  },
+  "scripts": {
+    "test": "node --test \"test/*.test.mjs\""
+  },
+  "peerDependencies": {
+    "@deepseek-ai/cordis": "workspace:~"
+  },
+  "devDependencies": {
+    "@deepseek-ai/cordis": "workspace:~"
+  }
+}

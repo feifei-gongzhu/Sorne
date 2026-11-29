@@ -1,0 +1,58 @@
+{
+  "name": "@deepseek-ai/exploration-runtime",
+  "description": "Sorne exploration runtime ported to the dsh workspace: mounts the exploration-domain service over an injected data directory, gates every in-project tool call through the business tool gateway, and ships the five ARTEX-style role presets (main/goals/planner/worker/reporter) as agent-preset plugins",
+  "version": "0.2.2-rc.1",
+  "publishConfig": {
+    "access": "public"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/deepseek-ai/deepseek-harness.git",
+    "directory": "packages/exploration/exploration-runtime"
+  },
+  "license": "MIT",
+  "type": "module",
+  "main": "./lib/index.mjs",
+  "exports": {
+    ".": "./lib/index.mjs",
+    "./role-main": "./lib/roles/main.mjs",
+    "./role-goals": "./lib/roles/goals.mjs",
+    "./role-planner": "./lib/roles/planner.mjs",
+    "./role-worker": "./lib/roles/worker.mjs",
+    "./role-reporter": "./lib/roles/reporter.mjs",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "lib/**/*.mjs"
+  ],
+  "engines": {
+    "node": ">=22.5.0"
+  },
+  "scripts": {
+    "test": "node --test \"test/*.test.mjs\""
+  },
+  "peerDependencies": {
+    "@deepseek-ai/cordis": "workspace:~",
+    "@deepseek-ai/exploration-domain": "workspace:~",
+    "@deepseek-ai/dsh-credentials": "workspace:*"
+  },
+  "devDependencies": {
+    "@deepseek-ai/cordis": "workspace:~",
+    "@deepseek-ai/exploration-domain": "workspace:~",
+    "@deepseek-ai/dsh-agent": "workspace:*",
+    "@deepseek-ai/dsh-agent-loop": "workspace:*",
+    "@deepseek-ai/dsh-agent-preset": "workspace:*",
+    "@deepseek-ai/dsh-agent-preset-registry": "workspace:*",
+    "@deepseek-ai/dsh-app-boot": "workspace:*",
+    "@deepseek-ai/dsh-llm": "workspace:*",
+    "@deepseek-ai/dsh-session": "workspace:*",
+    "@deepseek-ai/dsh-session-checkpoint-policy": "workspace:*",
+    "@deepseek-ai/dsh-session-persistence-jsonl": "workspace:*",
+    "@deepseek-ai/dsh-session-projection": "workspace:*",
+    "@deepseek-ai/dsh-session-query-sqlite": "workspace:*",
+    "@deepseek-ai/dsh-system-prompt": "workspace:*",
+    "@deepseek-ai/dsh-tool-executor-native": "workspace:*",
+    "@deepseek-ai/dsh-tools": "workspace:*",
+    "@deepseek-ai/dsh-credentials": "workspace:*"
+  }
+}

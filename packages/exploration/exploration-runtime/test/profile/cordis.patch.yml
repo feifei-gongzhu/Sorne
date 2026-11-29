@@ -1,0 +1,70 @@
+# 真实组合启动测试用的最小 profile（T07 主段）。
+#
+# 与 apps/cli/src/profile-boot.ts 的程序化路径同一机制：boot()（app-boot/src/index.ts:1200）
+# 以本文件为 root config 挂 Loader → mountRootInclude → 逐行装载——不是 mock ctx。
+# 行集合 = 组合所需最小服务链（dsh-tools→system-prompt、dsh-agent→session-projection、
+# dsh-agent-preset-registry→loader/sessionProjections/agents）+ exploration-runtime
+# + 四个 '@deepseek-ai/dsh-agent-preset' 预设行（plugins 指向本包 role-* 子路径，
+# 与 packages/bundle/base/cordis.patch.yml 追加行同形）。
+
+- id: system-prompt
+  name: '@deepseek-ai/dsh-system-prompt'
+
+- id: session-projection
+  name: '@deepseek-ai/dsh-session-projection'
+
+- id: agent
+  name: '@deepseek-ai/dsh-agent'
+
+- id: tools
+  name: '@deepseek-ai/dsh-tools'
+
+- id: agent-preset-registry
+  name: '@deepseek-ai/dsh-agent-preset-registry'
+  config:
+    # registry Config 要求 default（web-app bundle 同字段，cordis.patch.yml:598-602）；
+    # 测试组合无会话创建，default 仅满足 schema。
+    default: exploration-planner
+
+- id: exploration-runtime
+  name: '@deepseek-ai/exploration-runtime'
+
+- id: preset-exploration-main
+  name: '@deepseek-ai/dsh-agent-preset'
+  config:
+    id: exploration-main
+    name: Exploration main
+    plugins:
+      - name: '@deepseek-ai/exploration-runtime/role-main'
+
+- id: preset-exploration-goals
+  name: '@deepseek-ai/dsh-agent-preset'
+  config:
+    id: exploration-goals
+    name: Exploration goals
+    plugins:
+      - name: '@deepseek-ai/exploration-runtime/role-goals'
+
+- id: preset-exploration-planner
+  name: '@deepseek-ai/dsh-agent-preset'
+  config:
+    id: exploration-planner
+    name: Exploration planner
+    plugins:
+      - name: '@deepseek-ai/exploration-runtime/role-planner'
+
+- id: preset-exploration-worker
+  name: '@deepseek-ai/dsh-agent-preset'
+  config:
+    id: exploration-worker
+    name: Exploration worker
+    plugins:
+      - name: '@deepseek-ai/exploration-runtime/role-worker'
+
+- id: preset-exploration-reporter
+  name: '@deepseek-ai/dsh-agent-preset'
+  config:
+    id: exploration-reporter
+    name: Exploration reporter
+    plugins:
+      - name: '@deepseek-ai/exploration-runtime/role-reporter'

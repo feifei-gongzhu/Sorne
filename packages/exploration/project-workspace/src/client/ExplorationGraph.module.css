@@ -1,0 +1,340 @@
+/* 探索导图：分层 DAG（移植 ARTEX 视觉），配色跟随工作台 token。 */
+
+.root {
+  display: flex;
+  min-width: 0;
+  min-height: 0;
+  flex: 1 1 auto;
+  flex-direction: column;
+  background: var(--wb-canvas);
+}
+
+.toolbar {
+  display: flex;
+  flex: 0 0 auto;
+  min-height: 44px;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 12px;
+  padding: 8px 16px;
+  border-bottom: 1px solid var(--wb-border);
+  background: var(--wb-panel);
+}
+
+.title {
+  color: var(--wb-ink);
+  font-size: 13px;
+  font-weight: 500;
+}
+
+.legend,
+.edgeLegend {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.legendChip,
+.edgeChip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  border: 1px solid var(--wb-border);
+  border-radius: 999px;
+  corner-shape: round;
+  background: transparent;
+  color: var(--wb-ink-dim);
+  cursor: pointer;
+  font: inherit;
+  font-size: 11px;
+}
+
+.edgeChip {
+  cursor: default;
+}
+
+.legendChip:hover {
+  background: var(--wb-panel-raised);
+  color: var(--wb-ink);
+}
+
+.legendOff {
+  opacity: 0.35;
+  text-decoration: line-through;
+}
+
+.legendDot {
+  width: 7px;
+  height: 7px;
+  flex: 0 0 auto;
+  border-radius: 50%;
+  corner-shape: round;
+}
+
+.edgeLine {
+  width: 14px;
+  height: 2px;
+  flex: 0 0 auto;
+  border-radius: 999px;
+}
+
+.counts {
+  margin-inline-start: auto;
+  color: var(--wb-ink-faint);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+
+/* 缩放控件：− [100%] + ，点百分比恢复 100% */
+.zoomGroup {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border: 1px solid var(--wb-border);
+  border-radius: 999px;
+  corner-shape: round;
+  background: var(--wb-canvas);
+}
+
+.zoomButton {
+  display: inline-flex;
+  width: 22px;
+  height: 22px;
+  align-items: center;
+  justify-content: center;
+  border: 0;
+  border-radius: 50%;
+  corner-shape: round;
+  background: transparent;
+  color: var(--wb-ink-dim);
+  cursor: pointer;
+  font: inherit;
+  font-size: 14px;
+  line-height: 1;
+}
+
+.zoomButton:hover:not(:disabled) {
+  background: var(--wb-panel-raised);
+  color: var(--wb-ink);
+}
+
+.zoomButton:disabled {
+  opacity: 0.35;
+  cursor: default;
+}
+
+.zoomValue {
+  min-width: 46px;
+  padding: 0 4px;
+  border: 0;
+  background: transparent;
+  color: var(--wb-ink-dim);
+  cursor: pointer;
+  font: inherit;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  text-align: center;
+}
+
+.zoomValue:hover { color: var(--wb-ink); }
+
+.resetButton {
+  padding: 2px 9px;
+  border: 1px solid var(--wb-border);
+  border-radius: 999px;
+  corner-shape: round;
+  background: transparent;
+  color: var(--wb-ink-dim);
+  cursor: pointer;
+  font: inherit;
+  font-size: 11px;
+}
+
+.resetButton:hover {
+  background: var(--wb-panel-raised);
+  color: var(--wb-ink);
+}
+
+.truncated {
+  margin: 0;
+  padding: 6px 16px;
+  border-bottom: 1px solid var(--wb-border);
+  background: var(--wb-amber-soft);
+  color: var(--wb-ink-dim);
+  font-size: 11px;
+}
+
+.canvas {
+  position: relative;
+  min-width: 0;
+  min-height: 0;
+  flex: 1 1 auto;
+  /* 不用滚动容器：平移与缩放全部由 .world 的 transform 完成。
+     开 overflow:auto 会产生滚动条，且缩放时浏览器会夹住 scrollLeft/scrollTop，
+     导致「以指针为中心」计算漂移（表现为总是从左上角缩放）。 */
+  overflow: hidden;
+  cursor: grab;
+  background-image: radial-gradient(var(--wb-border) 1px, transparent 1px);
+  background-size: 18px 18px;
+  touch-action: none;
+}
+
+.canvas:active {
+  cursor: grabbing;
+}
+
+.world {
+  position: relative;
+  transform-origin: 0 0;
+  /* 不加 will-change: transform：它把 world 提升为独立合成层并按整数像素栅格化，
+     中文小字在缩放后明显发虚。交给浏览器按需重栅格更清晰。 */
+}
+
+.edges {
+  position: absolute;
+  inset-block-start: 0;
+  inset-inline-start: 0;
+  overflow: visible;
+  pointer-events: none;
+}
+
+.edgePath {
+  fill: none;
+  stroke-width: 1.8;
+  opacity: 0.75;
+}
+
+.node {
+  position: absolute;
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: 4px;
+  justify-content: flex-start;
+  padding: 8px 10px;
+  border: 1px solid var(--wb-border);
+  border-block-start: 3px solid var(--wb-ink-faint);
+  border-radius: var(--dsw-radius-md);
+  background: var(--wb-panel-raised);
+  box-shadow: 0 1px 2px rgb(0 0 0 / 6%);
+  color: var(--wb-ink);
+  cursor: pointer;
+  font: inherit;
+  text-align: start;
+  transition: box-shadow 0.15s ease, border-color 0.15s ease;
+}
+
+.node:hover {
+  box-shadow: 0 4px 12px rgb(0 0 0 / 10%);
+}
+
+.nodeSelected {
+  border-color: var(--wb-accent);
+  box-shadow: 0 0 0 2px var(--wb-accent-soft);
+}
+
+.nodeHead {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  gap: 6px;
+}
+
+.nodeKind {
+  flex: 0 0 auto;
+  padding: 0 7px;
+  border-radius: 999px;
+  corner-shape: round;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 18px;
+}
+
+.nodeId {
+  overflow: hidden;
+  margin-inline-start: auto;
+  color: var(--wb-ink-faint);
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.nodeLabel {
+  display: -webkit-box;
+  overflow: hidden;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+  color: var(--wb-ink);
+  font-size: 12px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.detail {
+  position: absolute;
+  inset-block-start: 56px;
+  inset-inline-end: 16px;
+  display: flex;
+  width: 320px;
+  max-height: calc(100% - 72px);
+  flex-direction: column;
+  gap: 8px;
+  overflow: auto;
+  padding: 14px;
+  border: 1px solid var(--wb-border-strong);
+  border-radius: var(--dsw-radius-lg);
+  background: var(--wb-panel);
+  box-shadow: 0 8px 24px rgb(0 0 0 / 14%);
+}
+
+.detailHead {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.detailClose {
+  margin-inline-start: auto;
+  width: 22px;
+  height: 22px;
+  border: 0;
+  border-radius: var(--dsw-radius-sm);
+  background: transparent;
+  color: var(--wb-ink-faint);
+  cursor: pointer;
+  font-size: 15px;
+  line-height: 1;
+}
+
+.detailClose:hover {
+  background: var(--wb-panel-raised);
+  color: var(--wb-ink);
+}
+
+.detailBody {
+  color: var(--wb-ink);
+  font-size: 12px;
+  line-height: 1.6;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.detailMeta {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  gap: 4px 10px;
+  color: var(--wb-ink-dim);
+  font-size: 11px;
+}
+
+.detailMeta > span:nth-child(odd) {
+  color: var(--wb-ink-faint);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .node { transition: none; }
+}
