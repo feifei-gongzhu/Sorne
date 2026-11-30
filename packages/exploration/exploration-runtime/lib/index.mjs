@@ -142,6 +142,26 @@ export function apply(ctx, config = {}) {
     return null;
   };
   /**
+   * 真实物理模型通道标识（base_url + model）：供跨项目共享 AIMD 并发池与 429 退避。
+   * 未配置时返回 null，由驱动回退到项目/角色维度键。
+   */
+  service.resolveEndpointKey = async (projectId, role) => {
+    try {
+      const { binding } = await getRoleModelBinding(service.pctx, { projectId, role });
+      let baseUrl = binding?.base_url ?? null;
+      let model = binding?.model ?? null;
+      if (!baseUrl || !model) {
+        const resolved = await resolveModelSetting(service.pctx, { role });
+        baseUrl = baseUrl ?? resolved?.setting?.base_url ?? null;
+        model = model ?? resolved?.setting?.model ?? null;
+      }
+      if (!baseUrl && !model) return null;
+      return `endpoint:${String(baseUrl ?? "").replace(/\/+$/, "")}|${String(model ?? "")}`;
+    } catch {
+      return null;
+    }
+  };
+  /**
    * 连接测试：按设置发一次最小 chat/completions（非流式，1 token），返回明确错误码。
    * 不返回密钥；测试失败不落库、不影响已保存配置。
    */

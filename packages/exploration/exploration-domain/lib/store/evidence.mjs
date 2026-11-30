@@ -346,23 +346,46 @@ export async function storeBlob(pctx, { projectId, bytes, representation, source
   if (sourceKind !== undefined && !SOURCE_KINDS.includes(sourceKind)) {
     throw badRequest(`source_kind 必须是以下之一：${SOURCE_KINDS.join(" / ")}`);
   }
-  // 项目存在性前置检查（事务内仍复查；中途被删则文件成为可识别孤立 Blob，§13）。
-  {
-    const store = await getStore(pctx);
-    requireProject(store.db, projectId);
-  }
-  const staged = await stageBytes(pctx, { projectId, bytes });
+  if (!Buffer.isBuffer(bytes)) throw badRequest("证据字节缺失（body 必须为原始字节流）");
+
+  const sha256 = sha256Hex(bytes);
   if (expectedSha256 !== undefined) {
     const want = String(expectedSha256).toLowerCase();
     if (!isSha256(want)) throw badRequest("expected_sha256 必须是 64 位十六进制");
-    if (want !== staged.sha256) {
-      await rm(staged.stagingPath, { force: true }).catch(() => {});
+    if (want !== sha256) {
       throw badRequest("上传内容与 expected_sha256 不符（传输损坏或来源不一致），已拒绝并丢弃暂存", {
         expected: want,
-        actual: staged.sha256,
+        actual: sha256,
       });
     }
   }
+
+  // 项目存在性前置检查 + 哈希前置去重：已固定且完好的同内容 Blob 跳过 staging/fsync/回读。
+  const store = await getStore(pctx);
+  requireProject(store.db, projectId);
+  const existing = store.db
+    .prepare("SELECT * FROM blobs WHERE project_id = ? AND sha256 = ? AND storage_status = 'verified'")
+    .get(projectId, sha256);
+  if (existing) {
+    const finalPath = layout.blobPath(pctx.dataDir, projectId, sha256);
+    try {
+      await access(finalPath, constants.F_OK);
+      const receipt = await registerBlob(pctx, {
+        projectId,
+        sha256,
+        byteSize: bytes.length,
+        representation,
+        sourceKind: sourceKind ?? "tool_gateway",
+        actor,
+        blobPath: finalPath,
+      });
+      return { ...receipt, deduplicated: true };
+    } catch {
+      /* 磁盘文件不存在时走正常写入固定流程 */
+    }
+  }
+
+  const staged = await stageBytes(pctx, { projectId, bytes });
   const fixed = await fixBlobFile(pctx, { projectId, sha256: staged.sha256, stagingPath: staged.stagingPath });
   const receipt = await registerBlob(pctx, {
     projectId,
@@ -541,7 +564,7 @@ function markBlobLost(pctx) {
  * （IDEMPOTENCY_KEY_REUSED）。同 URL 新版本内容时同事务追加 resource.content_changed。
  * 采集登记成功后尽力物化 assets/ 逻辑入口（视图失败不影响事实）。
  */
-export async function registerCapture(pctx, body, { actor = "unknown" } = {}) {
+export async function registerCapture(pctx, body, { actor = "unknown", skipDiskRehash = false } = {}) {
   const projectId = body?.project_id;
   if (!projectId || typeof projectId !== "string") throw badRequest("缺少 project_id");
   const toolCallId = body?.tool_call_id;
@@ -582,14 +605,28 @@ export async function registerCapture(pctx, body, { actor = "unknown" } = {}) {
     if (!row) throw apiError("INVALID_REFERENCE", `attempt_id 不存在：${body.attempt_id}`);
   }
 
-  // 采集前核实证据字节在磁盘上完好：缺失/损坏则标记 lost 并拒绝（不造假记录）。
-  const integrity = await verifyBlobIntegrity(pctx, { projectId, sha256: bodyBlob.sha256 });
-  if (integrity.status !== "verified") {
-    await markBlobLost(pctx)({ projectId, blobId: bodyBlob.id, integrity: integrity.status });
-    throw apiError("EVIDENCE_NOT_COMMITTED", `response_body_blob 证据文件${integrity.status === "missing" ? "缺失" : "内容与哈希不符"}，已标记 lost 并拒绝建立采集`, {
-      integrity: integrity.status,
-      next_requirements: ["重新上传并固定证据字节后，使用新的 tool_call_id 再次登记采集"],
-    });
+  // 采集前核实证据字节在磁盘上完好：同调用刚经 storeBlob 固定完毕时（skipDiskRehash=true）
+  // 仅校验磁盘路径存在，免去刚写完盘又把整份响应体全量读回重算 SHA-256 的冗余 I/O。
+  if (skipDiskRehash) {
+    const finalPath = layout.blobPath(pctx.dataDir, projectId, bodyBlob.sha256);
+    try {
+      await access(finalPath, constants.F_OK);
+    } catch {
+      await markBlobLost(pctx)({ projectId, blobId: bodyBlob.id, integrity: "missing" });
+      throw apiError("EVIDENCE_NOT_COMMITTED", "response_body_blob 证据文件缺失，已标记 lost 并拒绝建立采集", {
+        integrity: "missing",
+        next_requirements: ["重新上传并固定证据字节后，使用新的 tool_call_id 再次登记采集"],
+      });
+    }
+  } else {
+    const integrity = await verifyBlobIntegrity(pctx, { projectId, sha256: bodyBlob.sha256 });
+    if (integrity.status !== "verified") {
+      await markBlobLost(pctx)({ projectId, blobId: bodyBlob.id, integrity: integrity.status });
+      throw apiError("EVIDENCE_NOT_COMMITTED", `response_body_blob 证据文件${integrity.status === "missing" ? "缺失" : "内容与哈希不符"}，已标记 lost 并拒绝建立采集`, {
+        integrity: integrity.status,
+        next_requirements: ["重新上传并固定证据字节后，使用新的 tool_call_id 再次登记采集"],
+      });
+    }
   }
 
   let receipt = null;

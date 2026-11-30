@@ -62,7 +62,7 @@ function nodeView(row, extra = {}) {
  * @param {{ projectId: string, rootId?: string|null, includeTasks?: boolean, maxNodes?: number }} input
  */
 export async function readAssetTree(pctx, {
-  projectId, rootId = null, includeTasks = true, maxNodes = 500,
+  projectId, rootId = null, includeTasks = true, includeCounts = true, maxNodes = 500,
 } = {}) {
   if (!projectId || typeof projectId !== "string") throw apiError("BAD_REQUEST", "readAssetTree 需要 projectId");
   const store = await getStore(pctx);
@@ -102,12 +102,14 @@ export async function readAssetTree(pctx, {
 
     // 任务锚点：intents.target_asset_ids 是 JSON 数组（程序写入，读取容错）。
     const tasksByAsset = new Map();
+    const allIntents = includeTasks
+      ? db
+          .prepare(`SELECT id, question, kind, status, target_asset_ids, priority FROM intents
+                     WHERE project_id = ? ORDER BY created_seq`)
+          .all(projectId)
+      : [];
     if (includeTasks) {
-      const intents = db
-        .prepare(`SELECT id, question, kind, status, target_asset_ids, priority FROM intents
-                   WHERE project_id = ? ORDER BY created_seq`)
-        .all(projectId);
-      for (const intent of intents) {
+      for (const intent of allIntents) {
         for (const sourceAssetId of parseJson(intent.target_asset_ids, [])) {
           const assetId = aliasTargetById.get(sourceAssetId) ?? sourceAssetId;
           const list = tasksByAsset.get(assetId) ?? [];
@@ -125,38 +127,40 @@ export async function readAssetTree(pctx, {
     }
 
     const resourceCounts = new Map();
-    for (const row of db.prepare(`SELECT service_asset_id AS id, COUNT(*) AS c FROM resources
-      WHERE project_id = ? AND service_asset_id IS NOT NULL GROUP BY service_asset_id`).all(projectId)) {
-      const id = aliasTargetById.get(row.id) ?? row.id;
-      resourceCounts.set(id, (resourceCounts.get(id) ?? 0) + row.c);
-    }
     const relationCounts = new Map();
-    for (const row of db.prepare(`SELECT endpoint_id AS id, COUNT(*) AS c FROM (
-      SELECT from_id AS endpoint_id FROM relations WHERE project_id = ? AND retracted_at IS NULL
-      UNION ALL
-      SELECT to_id AS endpoint_id FROM relations WHERE project_id = ? AND retracted_at IS NULL
-    ) GROUP BY endpoint_id`).all(projectId, projectId)) {
-      const id = aliasTargetById.get(row.id) ?? row.id;
-      relationCounts.set(id, (relationCounts.get(id) ?? 0) + row.c);
-    }
     const vulnCounts = new Map();
-    for (const row of db.prepare(`SELECT asset_id AS id, COUNT(*) AS c FROM vulnerabilities
-      WHERE project_id = ? AND status = 'confirmed' AND asset_id IS NOT NULL
-      GROUP BY asset_id`).all(projectId)) {
-      const id = aliasTargetById.get(row.id) ?? row.id;
-      vulnCounts.set(id, (vulnCounts.get(id) ?? 0) + row.c);
-    }
     const credByHost = new Map();
-    try {
-      for (const row of db.prepare(`SELECT target_origin FROM project_credentials
-        WHERE project_id = ? AND status = 'active'`).all(projectId)) {
-        if (!row.target_origin) continue;
-        try {
-          const host = new URL(row.target_origin).hostname.toLowerCase();
-          credByHost.set(host, (credByHost.get(host) ?? 0) + 1);
-        } catch { /* 非标准 URL 忽略 */ }
+    if (includeCounts) {
+      for (const row of db.prepare(`SELECT service_asset_id AS id, COUNT(*) AS c FROM resources
+        WHERE project_id = ? AND service_asset_id IS NOT NULL GROUP BY service_asset_id`).all(projectId)) {
+        const id = aliasTargetById.get(row.id) ?? row.id;
+        resourceCounts.set(id, (resourceCounts.get(id) ?? 0) + row.c);
       }
-    } catch { /* 旧库尚未建表时忽略 */ }
+      for (const row of db.prepare(`SELECT endpoint_id AS id, COUNT(*) AS c FROM (
+        SELECT from_id AS endpoint_id FROM relations WHERE project_id = ? AND retracted_at IS NULL
+        UNION ALL
+        SELECT to_id AS endpoint_id FROM relations WHERE project_id = ? AND retracted_at IS NULL
+      ) GROUP BY endpoint_id`).all(projectId, projectId)) {
+        const id = aliasTargetById.get(row.id) ?? row.id;
+        relationCounts.set(id, (relationCounts.get(id) ?? 0) + row.c);
+      }
+      for (const row of db.prepare(`SELECT asset_id AS id, COUNT(*) AS c FROM vulnerabilities
+        WHERE project_id = ? AND status = 'confirmed' AND asset_id IS NOT NULL
+        GROUP BY asset_id`).all(projectId)) {
+        const id = aliasTargetById.get(row.id) ?? row.id;
+        vulnCounts.set(id, (vulnCounts.get(id) ?? 0) + row.c);
+      }
+      try {
+        for (const row of db.prepare(`SELECT target_origin FROM project_credentials
+          WHERE project_id = ? AND status = 'active'`).all(projectId)) {
+          if (!row.target_origin) continue;
+          try {
+            const host = new URL(row.target_origin).hostname.toLowerCase();
+            credByHost.set(host, (credByHost.get(host) ?? 0) + 1);
+          } catch { /* 非标准 URL 忽略 */ }
+        }
+      } catch { /* 旧库尚未建表时忽略 */ }
+    }
     const hostOfAsset = (key) => {
       const text = String(key ?? "").trim();
       if (!text) return "";
@@ -239,8 +243,7 @@ export async function readAssetTree(pctx, {
     const allTasks = [...tasksByAsset.values()].flat();
     const anchoredIds = new Set([...tasksByAsset.keys()]);
     const unanchored = includeTasks
-      ? db.prepare(`SELECT id, question, kind, status, priority, target_asset_ids FROM intents
-                     WHERE project_id = ? ORDER BY created_seq`).all(projectId)
+      ? allIntents
         .filter((intent) => {
           const targets = parseJson(intent.target_asset_ids, []);
           return targets.length === 0 || !targets.some((id) => anchoredIds.has(id));

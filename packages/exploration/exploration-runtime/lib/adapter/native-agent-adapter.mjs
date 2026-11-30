@@ -346,6 +346,7 @@ export class NativeAgentAdapter {
         setup,
       });
       agent = handle.agent;
+      this.handles.set(run.runId, handle);
       resumed = true;
     }
     if (agent === undefined) {
@@ -367,21 +368,28 @@ export class NativeAgentAdapter {
             setup,
           });
           agent = handle.agent;
+          this.handles.set(run.runId, handle);
           resumed = true;
         } catch {
           throw createError;
         }
       }
     }
+    this.runAgents.set(run.runId, agent);
     if (run.status === "planned") {
       // 事务 C：回写原生映射与启动观测；generation/fencing 在此校验（§23.1）。
-      const started = await markRunStarted(store, {
-        commandId,
-        nativeSessionId: sessionId,
-        generation,
-        fencingToken,
-      });
-      run = toRunView(started.run);
+      try {
+        const started = await markRunStarted(store, {
+          commandId,
+          nativeSessionId: sessionId,
+          generation,
+          fencingToken,
+        });
+        run = toRunView(started.run);
+      } catch (startError) {
+        this.#releaseRunContext(run.runId);
+        throw startError;
+      }
     }
     // run 级 system prompt 增补段：必须在任何 followup 之前就位——system prompt 的
     // 首次组装发生在第一轮，晚写就会漏掉首轮（ARTEX worker.go 的顺序也是先拼 sysBody
@@ -416,6 +424,15 @@ export class NativeAgentAdapter {
       todos: effectiveRunContext?.todos ?? "",
       runId: run.runId,
     });
+    // 钉住内部角色会话标题（source=user），避免 session-title-first-prompt-llm 为每次内部运行额外发起一次 LLM 起标题请求。
+    const sessionTitle = this.ctx.get("sessionTitle", false);
+    if (sessionTitle && typeof sessionTitle.rename === "function" && agent?.session && !sessionTitle.get?.(agent.session)) {
+      try {
+        sessionTitle.rename(agent.session, `[${projectId}] ${role} ${run.runId}`);
+      } catch {
+        /* 标题钉住失败不阻断运行 */
+      }
+    }
     // 开场 = 上下文包 + 调用方 opening。只有调用方显式给开场时才注入：
     // 无 opening 的手动 start（测试/诊断）不额外制造一轮模型调用。
     if (!idempotent && opening !== undefined) {
@@ -450,11 +467,15 @@ export class NativeAgentAdapter {
       if (meta?.role !== "planner") return;
       if (typeof meta.projectId === "string") this.service.setPlannerTodoList?.(meta.projectId, list);
     });
-    const state = new Map(); // attemptId → { text, index, lastFlush }
+    const STREAM_DB_FLUSH_MS = 2_500;
+    const STREAM_DB_FLUSH_BYTES = 8_192;
+    const state = new Map(); // attemptId → { text, index, lastFlush, lastFlushedLen, flushedToDb }
     const timers = new Map(); // attemptId → 尾随 flush 定时器
     const flush = (attemptId) => {
       const current = state.get(attemptId);
       if (!current || current.text === "") return;
+      current.flushedToDb = true;
+      current.lastFlushedLen = current.text.length;
       void (async () => {
         try {
           await upsertStreamPartial(await this.#pctx(), {
@@ -470,25 +491,30 @@ export class NativeAgentAdapter {
       if (frame.type === "chunk") {
         const chunk = frame.chunk;
         if (chunk?.type !== "text-delta" || typeof chunk.text !== "string") return;
-        const current = state.get(attemptId) ?? { text: "", index: 0, lastFlush: 0 };
+        const current = state.get(attemptId)
+          ?? { text: "", index: 0, lastFlush: Date.now(), lastFlushedLen: 0, flushedToDb: false };
         current.text += chunk.text;
         current.index = frame.index ?? current.index;
         state.set(attemptId, current);
+        // 实时同步写内存，避免每 250ms 抢占 SQLite 写锁；DB 仅做低频快照或 abandoned 落盘。
+        this.service.setStreamPartialMemory?.(runId, attemptId, {
+          text: current.text,
+          chunkIndex: current.index,
+        });
         const now = Date.now();
         const elapsed = now - current.lastFlush;
-        if (elapsed >= 250 || current.text.length >= 4096) {
+        const deltaBytes = current.text.length - current.lastFlushedLen;
+        if (elapsed >= STREAM_DB_FLUSH_MS || deltaBytes >= STREAM_DB_FLUSH_BYTES) {
           current.lastFlush = now;
           flush(attemptId);
         } else if (!timers.has(attemptId)) {
-          // 尾随 flush：本次被节流时，保证最新文本最迟 250ms 内落一次边界
-          // （否则流停住时边界会永远停在首个片段）。
           const timer = setTimeout(() => {
             timers.delete(attemptId);
             const latest = state.get(attemptId);
             if (!latest) return;
             latest.lastFlush = Date.now();
             flush(attemptId);
-          }, Math.max(10, 250 - elapsed));
+          }, Math.max(50, STREAM_DB_FLUSH_MS - elapsed));
           if (typeof timer.unref === "function") timer.unref();
           timers.set(attemptId, timer);
         }
@@ -499,16 +525,23 @@ export class NativeAgentAdapter {
         if (pending) { clearTimeout(pending); timers.delete(attemptId); }
         const outcome = frame.outcome;
         if (outcome?.kind === "committed") {
+          const hadDb = state.get(attemptId)?.flushedToDb === true;
           state.delete(attemptId);
-          void (async () => {
-            try { await clearStreamPartial(await this.#pctx(), { runId, attemptId }); } catch { /* 清理失败留待诊断 */ }
-          })();
+          this.service.clearStreamPartialMemory?.(runId, attemptId);
+          if (hadDb) {
+            void (async () => {
+              try { await clearStreamPartial(await this.#pctx(), { runId, attemptId }); } catch { /* 清理失败留待诊断 */ }
+            })();
+          }
         } else {
           flush(attemptId); // abandoned：把最后的可见文本留作 partial
         }
       }
     });
     this.streamDisposers.set(runId, () => {
+      for (const timer of timers.values()) clearTimeout(timer);
+      timers.clear();
+      state.clear();
       dispose();
       disposeTodo();
       // 会话元数据只在流订阅生命周期内需要；run 终态时释放，避免长跑进程堆积。
@@ -595,6 +628,7 @@ export class NativeAgentAdapter {
       resumed = true;
     }
     agent.cancel({ kind: cause });
+    this.runAgents.set(runId, agent);
     const cancelled = await cancelRun(store, { runId, reason: cause });
     // 取消后 dsh 仍会把已交付前缀以 interrupted 提交进 session，partial 边界靠
     // attempt-end 分支清除；因此这里给 5 秒宽限再注销监听（timer 已 unref，不阻进程退出）。
@@ -618,38 +652,50 @@ export class NativeAgentAdapter {
   }
 
   /**
-   * 释放某 run 的运行时附件（流订阅、工作记忆镜像、system 增补段）。
+   * 释放某 run 的运行时附件（流订阅、工作记忆镜像、system 增补段、Agent handle 与绑定）。
    *
-   * 流订阅必须注销：`streamDisposers` 在 #watchStream 里只是登记，若没有调用点，
-   * 每个 run 都会泄漏一个全局 session/event 监听器（一次探索可产生数百个 run）。
+   * 流订阅与 handle 必须注销：长跑数百个 run 后不 dispose 会导致 Cordis 预设子树、
+   * Session 日志与全局事件监听器永久滞留内存。
    *
    * 但**取消路径不能立即注销**：dsh 会把已交付的前缀以 `interrupted` 提交进
    * session（assistant/message），清除 partial 边界正是靠这个监听器里的
    * `attempt-end committed` 分支完成的（见 test/stream.test.mjs 的取消用例）。
-   * 立即注销会让 partial 永远留在库里。因此取消时给一个短宽限期。
    *
    * @param {string} runId
    * @param {{ streamGraceMs?: number }} [options]
    */
   #releaseRunContext(runId, { streamGraceMs = 0 } = {}) {
     const disposeStream = this.streamDisposers.get(runId);
-    if (disposeStream !== undefined) {
-      this.streamDisposers.delete(runId);
-      const close = () => { try { disposeStream(); } catch { /* 注销异常不阻断收口 */ } };
-      if (streamGraceMs > 0) {
-        const timer = setTimeout(close, streamGraceMs);
-        if (typeof timer.unref === "function") timer.unref();
-      } else {
-        close();
-      }
-    }
-    // 工作记忆的内存镜像同理释放：轨迹只对产生它的那次运行有意义（MemWalker §3.3
-    // 的工作记忆是「本次导航轨迹」，不是跨运行资产）。库表保留作审计。
-    this.service.clearWorkingMemory?.(runId);
+    if (disposeStream !== undefined) this.streamDisposers.delete(runId);
+    const handle = this.handles.get(runId);
+    if (handle !== undefined) this.handles.delete(runId);
     const agent = this.runAgents.get(runId);
-    if (agent === undefined) return;
-    this.runAgents.delete(runId);
-    this.service.clearRunContext?.(agent);
+    if (agent !== undefined) this.runAgents.delete(runId);
+
+    // 工作记忆的内存镜像立即释放：轨迹只对产生它的那次运行有意义。
+    this.service.clearWorkingMemory?.(runId);
+    if (agent !== undefined) this.service.clearRunContext?.(agent);
+
+    const finalize = () => {
+      if (disposeStream !== undefined) {
+        try { disposeStream(); } catch { /* 注销异常不阻断收口 */ }
+      }
+      this.service.clearStreamPartialMemory?.(runId);
+      this.sessionByRun.delete(runId);
+      if (agent !== undefined) {
+        try { this.service.unbind?.(agent); } catch { /* 解绑异常不阻断收口 */ }
+      }
+      if (typeof handle?.dispose === "function") {
+        void Promise.resolve(handle.dispose()).catch(() => { /* dispose 失败不阻断收口 */ });
+      }
+    };
+
+    if (streamGraceMs > 0) {
+      const timer = setTimeout(finalize, streamGraceMs);
+      if (typeof timer.unref === "function") timer.unref();
+    } else {
+      finalize();
+    }
   }
 
   /**

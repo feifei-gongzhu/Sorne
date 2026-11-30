@@ -12,6 +12,7 @@
  * 传输层只做「解析请求 → 调用 service.api → 写 JSON」，业务语义全在 api/域层。
  * 无 webServer 的组合（无头/测试）不注册路由，函数仍可直接被 IPC 适配调用。
  */
+import { addIntent } from "@deepseek-ai/exploration-domain/lib/store/steering.mjs";
 import { apiError } from "@deepseek-ai/exploration-domain/lib/errors.mjs";
 import { readRun } from "@deepseek-ai/exploration-domain/lib/store/runs.mjs";
 import { listStreamPartials } from "@deepseek-ai/exploration-domain/lib/store/stream-partials.mjs";
@@ -281,9 +282,15 @@ export async function handleExplorationRequest({ service, api, method, pathname,
       const goal = typeof body.goal === "string" ? body.goal.trim() : "";
       if (!name) throw apiError("BAD_REQUEST", "项目名称不得为空");
       if (!goal) throw apiError("BAD_REQUEST", "目标与需求不得为空（v1.2 建项要求）");
-      const scope = typeof body.scope === "string" ? body.scope.trim() : "";
-      const deliverables = typeof body.deliverables === "string" ? body.deliverables.trim() : "";
-      if (!scope || !deliverables) {
+      const executionMode = body.execution_mode === "direct" ? "direct" : "campaign";
+      const autoExpand = body.auto_expand !== undefined ? Boolean(body.auto_expand) : executionMode !== "direct";
+      let scope = typeof body.scope === "string" ? body.scope.trim() : "";
+      let deliverables = typeof body.deliverables === "string" ? body.deliverables.trim() : "";
+      if (executionMode === "direct") {
+        // 直通模式支持轻量建项：缺省 scope/deliverables 时自动从 goal 推导或使用单点验证默认验收。
+        if (!scope) scope = goal;
+        if (!deliverables) deliverables = "完成单点验证并给出真实抓包/观察证据";
+      } else if (!scope || !deliverables) {
         throw apiError("BAD_REQUEST", "建项要求目标、范围与约束、交付与验收三项齐全（v1.2）");
       }
       const description = [scope ? `范围与约束：${scope}` : "", deliverables ? `交付与验收：${deliverables}` : ""]
@@ -299,10 +306,52 @@ export async function handleExplorationRequest({ service, api, method, pathname,
         scopeRules: body.scopeRules ?? null,
         requestId: typeof body.requestId === "string" ? body.requestId : null,
       });
+      if (!created.idempotent) {
+        const store = await service.ready;
+        await store.runSerial((db) => {
+          db.prepare("UPDATE projects SET execution_mode = ?, auto_expand = ? WHERE id = ?")
+            .run(executionMode, autoExpand ? 1 : 0, created.project.id);
+        });
+        created.project.execution_mode = executionMode;
+        created.project.auto_expand = autoExpand ? 1 : 0;
+        if (executionMode === "direct") {
+          // 直通模式跳过开局 planner：直接生成高优先级意图并标记首条消息已受理，毫秒唤醒 worker。
+          await addIntent(service.pctx, {
+            projectId: created.project.id,
+            question: goal,
+            successCriteria: deliverables,
+            priority: 10,
+            actor: typeof body.actor === "string" ? body.actor : "user",
+          });
+          await store.runSerial((db) => {
+            db.prepare("UPDATE messages SET status = 'handled' WHERE project_id = ? AND direction = 'user' AND status = 'received'")
+              .run(created.project.id);
+          });
+          service.scheduler?.kick?.("direct_create", { projectId: created.project.id, roles: ["worker"] });
+        }
+      }
       return {
         status: created.idempotent ? 200 : 201,
         body: { project: created.project, requirement: created.requirement ?? null, idempotent: created.idempotent === true },
       };
+    }
+    if (method === "PATCH" && parts[0] === "projects" && parts[2] === "mode" && parts.length === 3) {
+      const projectId = parts[1];
+      const executionMode = body.execution_mode === "direct" ? "direct" : body.execution_mode === "campaign" ? "campaign" : null;
+      if (!executionMode) throw apiError("BAD_REQUEST", "execution_mode 必须是 direct 或 campaign");
+      const autoExpand = body.auto_expand !== undefined ? Boolean(body.auto_expand) : executionMode === "campaign";
+      const store = await service.ready;
+      const existing = await store.runSerial((db) => db.prepare("SELECT id FROM projects WHERE id = ?").get(projectId));
+      if (!existing) throw apiError("NOT_FOUND", `项目不存在：${projectId}`);
+      const updated = await store.runSerial((db) => {
+        db.prepare("UPDATE projects SET execution_mode = ?, auto_expand = ? WHERE id = ?")
+          .run(executionMode, autoExpand ? 1 : 0, projectId);
+        return db.prepare("SELECT * FROM projects WHERE id = ?").get(projectId);
+      });
+      if (executionMode === "campaign") {
+        service.scheduler?.kick?.("mode_upgrade", { projectId, roles: ["planner"] });
+      }
+      return { status: 200, body: { project: { ...updated } } };
     }
     if (method === "GET" && parts[0] === "projects" && parts.length === 1) {
       return {
@@ -835,28 +884,35 @@ export async function handleExplorationRequest({ service, api, method, pathname,
       return { status: 200, body: { window_minutes: windowMin, since, ...stats } };
     }
     if (method === "GET" && parts[0] === "projects" && parts[2] === "roles" && parts.length === 3) {
-      // 五角色运行快照（工作台拓扑用）：每个角色的最近运行与状态。
+      // 六角色运行快照（工作台拓扑用）：单次事务完成各角色最新态与总计数，避免全表拉取与双重扫描。
       const projectId = parts[1];
       const store = await service.ready;
-      const roles = ["main", "goals", "planner", "worker", "reporter"];
-      // 按 started_at 倒序：agent_runs 的 created_seq 在驱动路径下恒为 1
-      // （实测 reporter 27 条全为 1），用它排序会退化成插入顺序，
-      // 取到的"最近运行"其实是 2026-11-16 最早那次，界面因此永远显示空闲。
-      const rows = await store.runSerial((db) => db
-        .prepare(`SELECT role, status, started_at, ended_at, work_ref FROM agent_runs
-                   WHERE project_id = ? AND role IN ('main','goals','planner','worker','reporter')
-                   ORDER BY COALESCE(started_at, created_at) DESC`)
-        .all(projectId));
-      // 运行中的记录优先：同一角色既有 running 又有 ended 时，状态应报 running，
-      // 否则界面会把正在工作的角色显示成空闲。
+      const roles = ["main", "goals", "planner", "worker", "verifier", "reporter"];
+      const { rows, counts } = await store.runSerial((db) => {
+        const latestRows = db
+          .prepare(`SELECT role, status, started_at, ended_at, work_ref
+                      FROM (
+                        SELECT role, status, started_at, ended_at, work_ref,
+                               ROW_NUMBER() OVER (
+                                 PARTITION BY role, CASE WHEN status = 'running' THEN 0 ELSE 1 END
+                                 ORDER BY COALESCE(started_at, created_at) DESC
+                               ) AS rn
+                          FROM agent_runs
+                         WHERE project_id = ?
+                           AND role IN ('main','goals','planner','worker','verifier','reporter')
+                      )
+                     WHERE rn = 1`)
+          .all(projectId);
+        const countRows = db
+          .prepare(`SELECT role, COUNT(*) AS total FROM agent_runs WHERE project_id = ? GROUP BY role`)
+          .all(projectId);
+        return { rows: latestRows, counts: countRows };
+      });
       const latest = new Map();
       for (const row of rows) {
-        if (row.status === 'running') { latest.set(row.role, row); continue }
+        if (row.status === "running") { latest.set(row.role, row); continue; }
         if (!latest.has(row.role)) latest.set(row.role, row);
       }
-      const counts = await store.runSerial((db) => db
-        .prepare(`SELECT role, COUNT(*) AS total FROM agent_runs WHERE project_id = ? GROUP BY role`)
-        .all(projectId));
       const totals = new Map(counts.map((row) => [row.role, row.total]));
       return {
         status: 200,
@@ -1243,7 +1299,7 @@ export async function handleExplorationRequest({ service, api, method, pathname,
         userId: typeof body.userId === "string" ? body.userId : "user",
       });
       // 事件驱动：用户消息写入后立刻请求一轮调度，不必等下一个 5s tick。
-      service.scheduler?.kick?.("user_message");
+      service.scheduler?.kick?.("user_message", { projectId: parts[1], roles: ["planner"] });
       return { status: created.deduplicated ? 200 : 201, body: created };
     }
     if (method === "GET" && parts[0] === "projects" && parts[2] === "read") {
@@ -1384,6 +1440,10 @@ export async function handleExplorationRequest({ service, api, method, pathname,
     }
     if (method === "GET" && parts[0] === "runs" && parts.length === 2) {
       const detail = await service.adapter.inspect(parts[1]);
+      const memPartials = service.listStreamPartialMemory?.(parts[1]) ?? [];
+      const dbPartials = await listStreamPartials(service.pctx, { runId: parts[1] });
+      const mergedPartials = new Map(dbPartials.map((p) => [p.attempt_id, p]));
+      for (const p of memPartials) mergedPartials.set(p.attempt_id, p);
       return {
         status: 200,
         body: {
@@ -1391,8 +1451,8 @@ export async function handleExplorationRequest({ service, api, method, pathname,
           header: { id: String(detail.header?.id ?? ""), agentPreset: detail.header?.agentPreset ?? null },
           eventCount: detail.eventCount,
           events: detail.events.slice(-200).map((event) => ({ seq: event.seq, type: event.type, data: event.data })),
-          // T22：未提交的可见文本（partial）与最后片段边界；为空表示当前无生成中文本。
-          partials: await listStreamPartials(service.pctx, { runId: parts[1] }),
+          // T22：未提交的可见文本（partial）与最后片段边界；内存实时片段优先，为空表示当前无生成中文本。
+          partials: [...mergedPartials.values()],
         },
       };
     }
@@ -1546,6 +1606,50 @@ async function openRunStream({ ctx, service, runId, after, req, res }) {
   res.on("close", cleanup);
 }
 
+/** 项目级 SSE 实时推送：替代前端多路高频轮询，按 150ms 合并推送 invalidate 脉冲。 */
+function openProjectEventStream({ service, projectId, req, res }) {
+  res.writeHead(200, {
+    "content-type": "text/event-stream; charset=utf-8",
+    "cache-control": "no-cache, no-transform",
+    connection: "keep-alive",
+    "x-accel-buffering": "no",
+  });
+  const send = (payload) => {
+    if (res.writableEnded) return;
+    res.write(`data: ${JSON.stringify(payload)}\n\n`);
+  };
+  send({ type: "ready", projectId, at: new Date().toISOString() });
+
+  let debounceTimer = null;
+  let pendingKind = "update";
+  const dispose = typeof service.onProjectPulse === "function"
+    ? service.onProjectPulse(projectId, (evt) => {
+        pendingKind = evt?.kind ?? "update";
+        if (debounceTimer !== null) return;
+        debounceTimer = setTimeout(() => {
+          debounceTimer = null;
+          send({ type: "invalidate", kind: pendingKind, at: new Date().toISOString() });
+        }, 150);
+        if (typeof debounceTimer.unref === "function") debounceTimer.unref();
+      })
+    : () => {};
+
+  const heartbeat = setInterval(() => {
+    if (res.writableEnded) return;
+    res.write(": heartbeat\n\n");
+  }, 15_000);
+  if (typeof heartbeat.unref === "function") heartbeat.unref();
+
+  const cleanup = () => {
+    if (debounceTimer !== null) { clearTimeout(debounceTimer); debounceTimer = null; }
+    dispose();
+    clearInterval(heartbeat);
+    if (!res.writableEnded) res.end();
+  };
+  req.on("close", cleanup);
+  res.on("close", cleanup);
+}
+
 export function registerExplorationHttp(webCtx, { service, api, ctx }) {
   const route = {
     kind: "prefix",
@@ -1556,6 +1660,11 @@ export function registerExplorationHttp(webCtx, { service, api, ctx }) {
         // T22：流式事件（SSE）。committed 事件按 seq 续传；原生 assistant 帧提供
         // 逐字增量（进程内瞬时，断线即丢，符合报告 §8.5 的 partial 语义）。
         const restPath = url.pathname.startsWith(BASE) ? url.pathname.slice(BASE.length) : url.pathname;
+        const projectEventsMatch = /^\/projects\/([^/]+)\/events$/.exec(restPath);
+        if (projectEventsMatch && (req.method ?? "GET") === "GET") {
+          openProjectEventStream({ service, projectId: decodeURIComponent(projectEventsMatch[1]), req, res });
+          return;
+        }
         const streamMatch = /^\/runs\/([^/]+)\/stream$/.exec(restPath);
         if (streamMatch && (req.method ?? "GET") === "GET") {
           await openRunStream({ ctx, service, runId: decodeURIComponent(streamMatch[1]), after: Number(url.searchParams.get("after") ?? 0) || 0, req, res });

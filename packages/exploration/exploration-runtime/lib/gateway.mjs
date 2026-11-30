@@ -35,7 +35,7 @@ import { checkActionTargets } from "@deepseek-ai/exploration-domain/lib/store/sc
 export const NETWORK_TOOLS = Object.freeze(new Set(["web_fetch", "web_search"]));
 
 /** 必须携带有效目标的工具：禁止以空 targets 跳过范围闸门。 */
-const REQUIRED_TARGET_TOOLS = Object.freeze(new Set(["http_request"]));
+const REQUIRED_TARGET_TOOLS = Object.freeze(new Set(["http_request", "http_batch_probe"]));
 
 /** Shell 工具名集合：对其命令串做 best-effort 网络目标提取并过范围闸门。 */
 const SHELL_TOOLS = Object.freeze(new Set(["bash", "shell", "exec_command"]));
@@ -51,6 +51,7 @@ export const PUBLIC_INTEL_HOSTS = Object.freeze(new Set([
   "cveawg.mitre.org",
   "api.osv.dev",
   "osv.dev",
+  "crt.sh",
 ]));
 
 function publicIntelHosts() {
@@ -166,6 +167,11 @@ export function extractTargets(args, explicit) {
       }
     }
     if (typeof args.target === "string") push(args.target);
+    if (Array.isArray(args.requests)) {
+      for (const item of args.requests) {
+        if (item && typeof item === "object" && typeof item.url === "string") push(item.url);
+      }
+    }
   }
   if (Array.isArray(explicit)) {
     for (const t of explicit) {
@@ -282,13 +288,13 @@ export async function gatewayPreExecute(service, exec, next) {
     return next();
   }
 
-  // attempt 模式：register（范围/前提/租约/fencing/幂等/并发/预算全量过闸，登记 planned）
-  // → start（§17 逐跳：对声明目标集重申并按当前范围版本复检，转 running）。
+  // attempt 模式：原子 register_and_start（范围/前提/租约/fencing/幂等/并发/预算全量过闸并直接置 running），
+  // 把原本 4 次 SQLite 写事务（sweep+register+sweep+start）压成 1 次原子写事务。
   let registered;
   try {
     registered = await service.domain.toolGateway({
       session: binding.session,
-      action: "register",
+      action: "register_and_start",
       attemptId: binding.attemptId,
       fencingToken: binding.fencingToken,
       toolName,
@@ -299,27 +305,6 @@ export async function gatewayPreExecute(service, exec, next) {
     return denyFromApiError(error, `工具 ${toolName} 网关登记`);
   }
   const toolCallId = registered.tool_call.id;
-  try {
-    await service.domain.toolGateway({
-      session: binding.session,
-      action: "start",
-      attemptId: binding.attemptId,
-      toolCallId,
-      fencingToken: binding.fencingToken,
-      targets,
-    });
-  } catch (error) {
-    // 启动被拒：登记行落定为取消（planned 可取消；不掩盖拒绝原因）。
-    await service.domain.toolGateway({
-      session: binding.session,
-      action: "cancel",
-      attemptId: binding.attemptId,
-      toolCallId,
-      fencingToken: binding.fencingToken,
-      reason: `启动闸门拒绝：${error?.message ?? String(error)}`,
-    }).catch(() => {});
-    return denyFromApiError(error, `工具 ${toolName} 网关启动`);
-  }
   service.markPending(exec, { binding, toolCallId, targets });
   return next();
 }

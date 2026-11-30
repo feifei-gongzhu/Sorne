@@ -75,6 +75,7 @@ export const MAX_TARGETS_PER_CALL = 64;
 /** 工具调用网关动作目录（#26 单端点，动作路由）。 */
 export const TOOL_ACTIONS = Object.freeze([
   "register",
+  "register_and_start",
   "start",
   "complete",
   "mark_unknown",
@@ -1244,6 +1245,11 @@ function extractTargets(args, explicit) {
       }
     }
     if (typeof args.target === "string") push(args.target);
+    if (Array.isArray(args.requests)) {
+      for (const item of args.requests) {
+        if (item && typeof item === "object" && typeof item.url === "string") push(item.url);
+      }
+    }
   }
   if (Array.isArray(explicit)) {
     for (const t of explicit) {
@@ -1329,7 +1335,17 @@ export async function toolGateway(pctx, { session, action, ...rest }) {
     throw apiError("BAD_REQUEST", `未知工具网关动作：${action}（允许：${TOOL_ACTIONS.join(" / ")}）`);
   }
   const store = await getStore(pctx);
-  await sweepExecutionState(pctx, session.project_id);
+  // 快速只读检查：仅当项目已停止或存在已过期租约时才执行独立 sweep 事务（保留失败回滚隔离语义），
+  // 常规活跃路径省去每次工具调用白跑一次 BEGIN IMMEDIATE 写锁。
+  const needsSweep = store.db.prepare(
+    `SELECT 1 AS hit FROM attempts a JOIN projects p ON p.id = a.project_id
+      WHERE a.project_id = ? AND a.status IN ('leased','running')
+        AND (p.status = 'stopped' OR (a.lease_expires_at IS NOT NULL AND a.lease_expires_at <= ?))
+      LIMIT 1`,
+  ).get(session.project_id, nowIso()) !== undefined;
+  if (needsSweep) {
+    await sweepExecutionState(pctx, session.project_id);
+  }
   return store.runSerial((db) => {
     const now = nowIso();
     const att = loadAttempt(db, session.project_id, rest.attemptId);
@@ -1337,8 +1353,10 @@ export async function toolGateway(pctx, { session, action, ...rest }) {
     const intent = db.prepare("SELECT * FROM intents WHERE id = ?").get(att.intent_id);
 
     switch (action) {
-      case "register": {
-        assertLiveLease(db, { project, att, fencingToken: rest.fencingToken, phase: "工具登记" });
+      case "register":
+      case "register_and_start": {
+        const autoStart = action === "register_and_start";
+        assertLiveLease(db, { project, att, fencingToken: rest.fencingToken, phase: autoStart ? "工具登记与启动" : "工具登记" });
         if (typeof rest.toolName !== "string" || !rest.toolName.trim()) {
           throw apiError("BAD_REQUEST", "缺少 tool_name");
         }
@@ -1410,14 +1428,26 @@ export async function toolGateway(pctx, { session, action, ...rest }) {
         db.prepare(
           `INSERT INTO tool_calls (id, project_id, attempt_id, tool_name, args_digest, status,
              started_at, ended_at, evidence_refs, error, created_at, created_by, created_seq, updated_seq)
-           VALUES (?, ?, ?, ?, ?, 'planned', NULL, NULL, '[]', '', ?, ?, ?, ?)`,
-        ).run(id, session.project_id, att.id, rest.toolName, argsDigest, now, agent, commitSeq, commitSeq);
+           VALUES (?, ?, ?, ?, ?, ?, ?, NULL, '[]', '', ?, ?, ?, ?)`,
+        ).run(
+          id,
+          session.project_id,
+          att.id,
+          rest.toolName,
+          argsDigest,
+          autoStart ? "running" : "planned",
+          autoStart ? now : null,
+          now,
+          agent,
+          commitSeq,
+          commitSeq,
+        );
         const row = db.prepare("SELECT * FROM tool_calls WHERE id = ?").get(id);
         return {
           tool_call: toolCallView(row),
           declared_targets: targets,
           gate: {
-            phase: "register",
+            phase: autoStart ? "register_and_start" : "register",
             scope_revision: scopeVerdicts.length ? scopeVerdicts[0].scope_revision : null,
             targets_checked: scopeVerdicts.map((v) => ({ target: v.target, verdict: v.verdict })),
             lease_expires_at: att.lease_expires_at,

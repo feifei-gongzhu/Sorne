@@ -15,9 +15,9 @@
  * 同一调用会登记两行（§10.2 一调用一 TC 编号）。
  */
 
-/** 工具输出渲染：业务回执是持久回执 JSON（含 gate/tool_call 等编号字段），整体文本化。 */
+/** 工具输出渲染：业务回执是持久回执 JSON（含 gate/tool_call 等编号字段），紧凑序列化避免多余空白占 Token。 */
 function renderBusinessValue(value) {
-  return [{ type: "text", text: JSON.stringify(value ?? null, null, 2) }];
+  return [{ type: "text", text: JSON.stringify(value ?? null) }];
 }
 
 /**

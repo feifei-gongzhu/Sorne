@@ -141,11 +141,21 @@ export function collectTaskTree(db, { projectId }) {
  * @returns {{ text: string, level: number, budget_tokens: number, used_tokens: number,
  *             counts: object, truncated: boolean, live_hidden: number }}
  */
+function estimateTokens(text) {
+  const s = String(text ?? "");
+  if (s.length === 0) return 0;
+  let nonAscii = 0;
+  for (let i = 0; i < s.length; i += 1) {
+    if (s.charCodeAt(i) > 0x7f) nonAscii += 1;
+  }
+  return Math.ceil(nonAscii / 1.4 + (s.length - nonAscii) / 4);
+}
+
 export function makeTaskTree(db, {
-  projectId, budgetTokens = 1200, recentDone = 8, maxLive = 30, leafTextChars = 90,
+  projectId, budgetTokens = 2800, recentDone = 8, maxLive = 30, leafTextChars = 90,
 } = {}) {
   const data = collectTaskTree(db, { projectId });
-  const budget = Math.max(200, Number(budgetTokens) || 1200);
+  const budget = Math.max(200, Number(budgetTokens) || 2800);
   const liveCap = Math.max(1, Number(maxLive) || 30);
 
   // 逐档尝试：先全展开，超预算就降一档，直到放得下或到最低档。
@@ -153,7 +163,7 @@ export function makeTaskTree(db, {
   let rendered = null;
   for (const level of order) {
     const { text, liveHidden } = renderAtLevel(data, { level, recentDone, liveCap, leafTextChars });
-    const used = Math.ceil(text.length / 4);
+    const used = estimateTokens(text);
     rendered = { text, level, used, liveHidden };
     if (used <= budget) break;
   }

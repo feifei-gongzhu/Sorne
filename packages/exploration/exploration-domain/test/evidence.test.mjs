@@ -211,7 +211,7 @@ test("representation 必填且受枚举约束；expected_sha256 不符拒绝且�
       assert.equal(wrong.body.actual, sha256hex(bytes));
       const store = await evidence.getStore(pctx);
       assert.equal(store.db.prepare("SELECT COUNT(*) AS c FROM blobs WHERE project_id='PRJ-T5'").get().c, 0);
-      const staging = await readdir(layout.evidenceDirs(dir, "PRJ-T5").staging);
+      const staging = await readdir(layout.evidenceDirs(dir, "PRJ-T5").staging).catch((e) => (e?.code === "ENOENT" ? [] : Promise.reject(e)));
       assert.equal(staging.length, 0, "失败上传应清空暂存");
     });
   }));

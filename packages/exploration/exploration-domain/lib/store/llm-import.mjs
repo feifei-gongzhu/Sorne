@@ -24,7 +24,7 @@ import { apiError } from "../errors.mjs";
 import { readLlmSettings, resolveEffectiveConfig } from "./llm-settings.mjs";
 import { setRoleModelBinding } from "./model-bindings.mjs";
 
-const ROLES = Object.freeze(["main", "goals", "planner", "worker", "reporter"]);
+const ROLES = Object.freeze(["main", "goals", "planner", "worker", "reporter", "verifier"]);
 
 function fingerprint(secret) {
   return createHash("sha256").update(String(secret), "utf8").digest("hex").slice(0, 12);

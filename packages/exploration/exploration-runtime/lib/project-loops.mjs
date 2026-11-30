@@ -12,8 +12,9 @@
  * scheduler.tick 负责——两条路径职责分离，与 ARTEX 的 Engine 分工一致。
  */
 
-const WORKER_IDLE_MS = 800;
-const PLANNER_IDLE_MS = 2_000;
+const WORKER_FALLBACK_IDLE_MS = 12_000;
+const PLANNER_FALLBACK_IDLE_MS = 15_000;
+const ERROR_BACKOFF_MS = 1_500;
 const OWNER_RENEW_MS = 60_000;
 
 /**
@@ -30,12 +31,13 @@ const OWNER_RENEW_MS = 60_000;
  */
 export function createProjectLoops({ service, driver, projectId, ownerGeneration, ownerId, slots, logger = null }) {
   const log = logger ?? service.pctx?.logger ?? { info: () => {}, warn: () => {}, error: () => {} };
-  // 单一停止标志：本组内所有协程（1 planner + N worker + reporter）共享同一个开关。
-  // 原来每个协程各持一个 controller.cancel，但 cancel 只是把全局 stopped 置真，
-  // 语义等价于 stop()，却让人误以为可以单独停某一个——已移除这层误导。
   let stopped = false;
 
-  /** worker 协程：持续认领 attempt 待办；领不到就短暂休眠。 */
+  const waitOrSleep = (role, ms) => (typeof service.waitWake === "function"
+    ? service.waitWake(projectId, role, ms)
+    : sleep(ms));
+
+  /** worker 协程：持续认领 attempt 待办；领不到就挂起等待 WakeHub 唤醒或低频兜底。 */
   function startWorkerLoop(index) {
     void (async () => {
       const name = `work#${index + 1}`;
@@ -44,17 +46,16 @@ export function createProjectLoops({ service, driver, projectId, ownerGeneration
           const handled = await driver.driveOne(projectId, ownerGeneration, {
             role: "worker", name,
           });
-          // handled=false 表示这次没领到活：短暂休眠后重试（对齐 ARTEX 800ms）。
-          if (!handled) await sleep(WORKER_IDLE_MS);
+          if (!handled && !stopped) await waitOrSleep("worker", WORKER_FALLBACK_IDLE_MS);
         } catch (error) {
           log.warn?.(`exploration-loops: ${name} 异常：${error?.message ?? String(error)}`);
-          await sleep(WORKER_IDLE_MS);
+          if (!stopped) await sleep(ERROR_BACKOFF_MS);
         }
       }
     })();
   }
 
-  /** planner 协程：处理规划/汇报/意图；节奏比 worker 慢，避免空转。 */
+  /** planner 协程：处理规划/汇报/意图；由 WakeHub 毫秒唤醒或 15s 兜底。 */
   function startPlannerLoop() {
     void (async () => {
       while (!stopped) {
@@ -62,19 +63,17 @@ export function createProjectLoops({ service, driver, projectId, ownerGeneration
           const handled = await driver.driveOne(projectId, ownerGeneration, {
             role: "planner", name: "planner",
           });
-          if (!handled) await sleep(PLANNER_IDLE_MS);
+          if (!handled && !stopped) await waitOrSleep("planner", PLANNER_FALLBACK_IDLE_MS);
         } catch (error) {
           log.warn?.(`exploration-loops: planner 异常：${error?.message ?? String(error)}`);
-          await sleep(PLANNER_IDLE_MS);
+          if (!stopped) await sleep(ERROR_BACKOFF_MS);
         }
       }
     })();
   }
 
   /**
-   * 单例角色协程（reporter / main）：这类待办低频（漏洞报告、人机接口消息），
-   * 串行处理即可，但要保证「有待办就一定有人认领」——否则 reporter 的
-   * report_request 会像此前那样永久挂在 pending 里。
+   * 单例角色协程（reporter / verifier）。
    */
   function startRoleLoop(role, idleMs) {
     void (async () => {
@@ -83,10 +82,10 @@ export function createProjectLoops({ service, driver, projectId, ownerGeneration
           const handled = await driver.driveOne(projectId, ownerGeneration, {
             role, name: role,
           });
-          if (!handled) await sleep(idleMs);
+          if (!handled && !stopped) await waitOrSleep(role, idleMs);
         } catch (error) {
           log.warn?.(`exploration-loops: ${role} 异常：${error?.message ?? String(error)}`);
-          await sleep(idleMs);
+          if (!stopped) await sleep(ERROR_BACKOFF_MS);
         }
       }
     })();
@@ -105,17 +104,15 @@ export function createProjectLoops({ service, driver, projectId, ownerGeneration
 
   for (let i = 0; i < Math.max(1, slots); i += 1) startWorkerLoop(i);
   startPlannerLoop();
-  // reporter 必须有自己的协程：报告的 report_request 待办此前没有任何角色认领，
-  // 会一直挂在 pending（V-0013 从 08:43 挂到 09:50 无人处理）。
-  // main 不在此列：它是人机接口，只在用户对话时唤起，不参与自动调度。
-  startRoleLoop("reporter", PLANNER_IDLE_MS);
-  startRoleLoop("verifier", PLANNER_IDLE_MS);
+  startRoleLoop("reporter", PLANNER_FALLBACK_IDLE_MS);
+  startRoleLoop("verifier", PLANNER_FALLBACK_IDLE_MS);
 
   return {
-    /** 停止全部协程（等待在跑的 loop 看到 stopped 后自然退出）。 */
+    /** 停止全部协程（唤醒所有等待中的协程使其立即看到 stopped 退出）。 */
     stop() {
       stopped = true;
       clearInterval(renewTimer);
+      service.notifyWake?.(projectId);
     },
   };
 }

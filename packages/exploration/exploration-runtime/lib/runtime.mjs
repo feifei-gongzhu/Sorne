@@ -108,8 +108,16 @@ export function createRuntime({ logger, dataDir, pluginDir = "", version = "" })
    * appendWorkingMemory 同时写，顺序一致。
    */
   const workingMemoryByRun = new Map();
+  /** 工作记忆累计写入条数（单调递增，不受 24 条环形上限截断，供长跑分桶刷新）。 */
+  const workingMemoryTotalByRun = new Map();
   /** 每次运行注入的工作记忆上限（条），最近优先保留。 */
   const WORKING_MEMORY_MAX_ENTRIES = 24;
+  /** 进程内协程事件唤醒枢纽：`${projectId}:${role}` -> Set<() => void>。 */
+  const wakeWaiters = new Map();
+  /** 项目级前端 SSE 推送监听器：projectId -> Set<(event) => void>。 */
+  const projectPulseListeners = new Map();
+  /** 流式可见文本内存缓存：runId -> Map<attemptId, { attempt_id, text, chunk_index, updated_at }>。 */
+  const streamPartialsMemory = new Map();
 
   const service = {
     kind: "exploration-runtime",
@@ -327,6 +335,30 @@ export function createRuntime({ logger, dataDir, pluginDir = "", version = "" })
     },
 
     /**
+     * 预加载/异步读取 planner 跨唤醒待办（从 SQLite planner_todos 恢复到内存缓存）。
+     * @param {string} projectId
+     * @returns {Promise<Array<{content: string, status: string}>>}
+     */
+    async loadPlannerTodoList(projectId) {
+      if (typeof projectId !== "string" || projectId.trim() === "") return [];
+      if (plannerTodos.has(projectId)) return service.plannerTodoList(projectId);
+      try {
+        const store = await service.ready;
+        const row = store.db.prepare("SELECT todos_json FROM planner_todos WHERE project_id = ?").get(projectId);
+        const parsed = row?.todos_json ? JSON.parse(row.todos_json) : [];
+        const normalized = (Array.isArray(parsed) ? parsed : [])
+          .filter((item) => item && typeof item.content === "string" && item.content.trim() !== "")
+          .map((item) => ({
+            content: item.content.trim(),
+            status: ["pending", "in_progress", "completed"].includes(item.status) ? item.status : "pending",
+          }));
+        plannerTodos.set(projectId, normalized);
+        return normalized.map((item) => ({ ...item }));
+      } catch {
+        return [];
+      }
+    },
+    /**
      * 读取 planner 的跨唤醒待办（projectId 维度）。
      * @returns {Array<{content: string, status: string}>} 空数组表示尚未写过。
      */
@@ -335,7 +367,7 @@ export function createRuntime({ logger, dataDir, pluginDir = "", version = "" })
       return Array.isArray(list) ? list.map((item) => ({ ...item })) : [];
     },
     /**
-     * 写入 planner 的跨唤醒待办（整表替换，与 todo_write 的语义一致）。
+     * 写入 planner 的跨唤醒待办（整表替换，同步写内存并异步落盘 SQLite）。
      * @param {string} projectId
      * @param {Array<{content: string, status: string}>} list
      */
@@ -343,15 +375,145 @@ export function createRuntime({ logger, dataDir, pluginDir = "", version = "" })
       if (typeof projectId !== "string" || projectId.trim() === "") {
         throw new Error("exploration-runtime: setPlannerTodoList 需要 projectId");
       }
-      plannerTodos.set(
-        projectId,
-        (Array.isArray(list) ? list : [])
-          .filter((item) => item && typeof item.content === "string" && item.content.trim() !== "")
-          .map((item) => ({
-            content: item.content.trim(),
-            status: ["pending", "in_progress", "completed"].includes(item.status) ? item.status : "pending",
-          })),
-      );
+      const normalized = (Array.isArray(list) ? list : [])
+        .filter((item) => item && typeof item.content === "string" && item.content.trim() !== "")
+        .map((item) => ({
+          content: item.content.trim(),
+          status: ["pending", "in_progress", "completed"].includes(item.status) ? item.status : "pending",
+        }));
+      plannerTodos.set(projectId, normalized);
+      void service.ready
+        .then((store) => store.runSerial((db) => {
+          db.prepare(
+            `INSERT INTO planner_todos (project_id, todos_json, updated_at)
+             VALUES (?, ?, ?)
+             ON CONFLICT(project_id) DO UPDATE SET
+               todos_json = excluded.todos_json, updated_at = excluded.updated_at`,
+          ).run(projectId, JSON.stringify(normalized), new Date().toISOString());
+        }))
+        .catch(() => { /* 持久化失败不阻断内存缓存更新 */ });
+    },
+
+    /**
+     * WakeHub：等待某个项目的指定角色被事件唤醒，或超时兜底返回。
+     * @param {string} projectId
+     * @param {string} role
+     * @param {number} timeoutMs
+     * @returns {Promise<boolean>} true 表示事件唤醒，false 表示超时兜底。
+     */
+    waitWake(projectId, role, timeoutMs = 15_000) {
+      const key = `${projectId}:${role}`;
+      return new Promise((resolve) => {
+        let settled = false;
+        let timer = null;
+        const onWake = () => {
+          if (settled) return;
+          settled = true;
+          if (timer) clearTimeout(timer);
+          const set = wakeWaiters.get(key);
+          if (set) {
+            set.delete(onWake);
+            if (set.size === 0) wakeWaiters.delete(key);
+          }
+          resolve(true);
+        };
+        let set = wakeWaiters.get(key);
+        if (!set) {
+          set = new Set();
+          wakeWaiters.set(key, set);
+        }
+        set.add(onWake);
+        timer = setTimeout(() => {
+          if (settled) return;
+          settled = true;
+          const cur = wakeWaiters.get(key);
+          if (cur) {
+            cur.delete(onWake);
+            if (cur.size === 0) wakeWaiters.delete(key);
+          }
+          resolve(false);
+        }, Math.max(50, Number(timeoutMs) || 15_000));
+        if (typeof timer.unref === "function") timer.unref();
+      });
+    },
+
+    /**
+     * WakeHub：立即唤醒某个项目下等待中的角色协程。
+     * @param {string} projectId
+     * @param {string|string[]|null} roles - 为空时唤醒该项目全部角色。
+     */
+    notifyWake(projectId, roles = null) {
+      if (!projectId) return;
+      const targets = roles == null
+        ? ROLES
+        : (Array.isArray(roles) ? roles : [roles]);
+      for (const role of targets) {
+        const key = `${projectId}:${role}`;
+        const set = wakeWaiters.get(key);
+        if (!set || set.size === 0) continue;
+        for (const fn of [...set]) fn();
+      }
+      service.emitProjectPulse(projectId, "wake");
+    },
+
+    /** 订阅某个项目的实时脉冲通知（供 SSE 推送前端刷新）。 */
+    onProjectPulse(projectId, listener) {
+      if (!projectId || typeof listener !== "function") return () => {};
+      let set = projectPulseListeners.get(projectId);
+      if (!set) {
+        set = new Set();
+        projectPulseListeners.set(projectId, set);
+      }
+      set.add(listener);
+      return () => {
+        const cur = projectPulseListeners.get(projectId);
+        if (!cur) return;
+        cur.delete(listener);
+        if (cur.size === 0) projectPulseListeners.delete(projectId);
+      };
+    },
+
+    /** 发送项目级实时脉冲通知（由 scheduler/feed/wake 触发）。 */
+    emitProjectPulse(projectId, kind = "update") {
+      if (!projectId) return;
+      const set = projectPulseListeners.get(projectId);
+      if (!set || set.size === 0) return;
+      const evt = { kind, at: new Date().toISOString() };
+      for (const fn of [...set]) {
+        try { fn(evt); } catch { /* 单个订阅者异常不影响其他订阅者 */ }
+      }
+    },
+
+    /** 内存级流式可见文本（避免每 250ms 写 SQLite 写锁）。 */
+    setStreamPartialMemory(runId, attemptId, { text, chunkIndex = 0, updatedAt = new Date().toISOString() } = {}) {
+      if (!runId || !attemptId) return;
+      let byAttempt = streamPartialsMemory.get(runId);
+      if (!byAttempt) {
+        byAttempt = new Map();
+        streamPartialsMemory.set(runId, byAttempt);
+      }
+      byAttempt.set(attemptId, {
+        attempt_id: attemptId,
+        text: String(text ?? ""),
+        chunk_index: Number(chunkIndex) || 0,
+        updated_at: updatedAt,
+      });
+    },
+    clearStreamPartialMemory(runId, attemptId = null) {
+      if (!runId) return;
+      if (!attemptId) {
+        streamPartialsMemory.delete(runId);
+        return;
+      }
+      const byAttempt = streamPartialsMemory.get(runId);
+      if (!byAttempt) return;
+      byAttempt.delete(attemptId);
+      if (byAttempt.size === 0) streamPartialsMemory.delete(runId);
+    },
+    listStreamPartialMemory(runId) {
+      const byAttempt = streamPartialsMemory.get(runId);
+      if (!byAttempt || byAttempt.size === 0) return [];
+      return [...byAttempt.values()].sort((a, b) => String(a.updated_at).localeCompare(String(b.updated_at)));
     },
 
     /**
@@ -375,15 +537,22 @@ export function createRuntime({ logger, dataDir, pluginDir = "", version = "" })
       // 有界：只留最近 N 条（论文的工作记忆同样截断到上下文窗口内）。
       if (list.length > WORKING_MEMORY_MAX_ENTRIES) list.splice(0, list.length - WORKING_MEMORY_MAX_ENTRIES);
       workingMemoryByRun.set(runId, list);
+      workingMemoryTotalByRun.set(runId, (workingMemoryTotalByRun.get(runId) ?? 0) + 1);
     },
     /** 读取某次运行的工作记忆（最近优先，返回副本）。 */
     workingMemoryOf(runId) {
       if (typeof runId !== "string" || runId === "") return [];
       return (workingMemoryByRun.get(runId) ?? []).map((entry) => ({ ...entry }));
     },
+    /** 读取某次运行累计写入的工作记忆总条数（单调递增）。 */
+    workingMemoryCountOf(runId) {
+      if (typeof runId !== "string" || runId === "") return 0;
+      return workingMemoryTotalByRun.get(runId) ?? (workingMemoryByRun.get(runId)?.length ?? 0);
+    },
     /** 清空某次运行的工作记忆（run 终态时调用）。 */
     clearWorkingMemory(runId) {
       if (typeof runId !== "string" || runId === "") return false;
+      workingMemoryTotalByRun.delete(runId);
       return workingMemoryByRun.delete(runId);
     },
 

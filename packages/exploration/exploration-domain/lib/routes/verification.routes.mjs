@@ -20,7 +20,7 @@ import {
   submitVerificationResult,
 } from "../store/verification.mjs";
 
-const REQUESTER_ROLES = Object.freeze(["worker", "main", "reporter"]);
+const REQUESTER_ROLES = Object.freeze(["worker", "main", "reporter", "verifier"]);
 
 function csvParam(query, name, allowed, label) {
   const raw = query[name];
@@ -79,11 +79,11 @@ export const routes = [
           "POST /verification-results 仅验证身份会话可调用（请求头 x-sorne-session；§8.3 独立性由调用身份和服务权限落实）",
         );
       }
-      if (session.role !== "reporter") {
+      if (session.role !== "verifier" && session.role !== "reporter") {
         throw apiError(
           "TRUST_DENIED",
           `验证结果仅 verifier 角色可提交（§8.3(1)；发现者不能假冒 verifier 身份）；当前会话角色为 ${session.role}（actor=${session.actor}）`,
-          { detail: { role: session.role, required: "reporter" } },
+          { detail: { role: session.role, required: "verifier" } },
         );
       }
       return submitVerificationResult(pctx, { session, input: body ?? {} });

@@ -177,7 +177,7 @@ test("businessToolDefinition/registerBusinessTools：目录条目 → ToolDefini
   assert.equal(def.name, "read_record");
   assert.notEqual(def.output, undefined);
   assert.equal(typeof def.output.render, "function");
-  assert.deepEqual(def.output.render({}, { ok: true }), [{ type: "text", text: JSON.stringify({ ok: true }, null, 2) }]);
+  assert.deepEqual(def.output.render({}, { ok: true }), [{ type: "text", text: JSON.stringify({ ok: true }) }]);
 
   // 工具执行 → 领域 getRecord 透传（记录不存在时领域错误原样冒泡）
   await assert.rejects(() => def.execute({ id: "NOPE-1" }, { agent, token: Symbol("x") }));

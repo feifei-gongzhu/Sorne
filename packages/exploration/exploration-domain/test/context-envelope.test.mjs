@@ -51,7 +51,7 @@ test("预算不足：按优先级裁剪并记录遗漏原因与引用数", async
   assert.match(built.text, /已省略（按下面的入口按需读取，不是丢弃）/);
   // 最高优先级（授权）应被保留。
   assert.ok(built.envelope.sections.some((section) => section.key === "scope"));
-  assert.equal(ROLE_BUDGETS.planner, 6_000);
+  assert.equal(ROLE_BUDGETS.planner, 14_000);
 });
 
 test("指针约定：省略段必须把可解引用编号渲染成入口，不能只给条数", async (t) => {

@@ -10,6 +10,9 @@
  *   - executor/target：计入预算后重派（本次实现为放回带短退避，计数由 attempts/预算侧承担）；
  *   - control/domain：直接标记完成（避免无意义重试），由业务记录表达原因。
  */
+import { mkdirSync } from "node:fs";
+import { join } from "node:path";
+import { createUserMessage } from "@deepseek-ai/dsh-llm";
 import { classifyFailure } from "@deepseek-ai/exploration-domain/lib/store/failure-domains.mjs";
 import { getMessage } from "@deepseek-ai/exploration-domain/lib/store/messages.mjs";
 import {
@@ -164,8 +167,18 @@ async function waitForIdle(ctx, agent, timeoutMs = 10 * 60_000) {
     // 监听装好后再查一次：状态可能在检查与监听之间已经收敛（否则永久挂住，
     // 实测症状是待办卡在 claimed、attempt_count 不断累加却永不完成）。
     if (quiescent()) { finish(null, "idle"); return; }
-    // 主等待到点 → 进入结算窗口，让模型把已识别的事实写回；窗口内仍不收敛才判 timeout。
+    // 主等待到点 → 进入结算窗口：主动注入收尾提醒，让模型把已识别的事实写回；窗口内仍不收敛才判 timeout。
     mainTimer = setTimeout(() => {
+      try {
+        agent.inject?.(createUserMessage({
+          content: [{
+            type: "text",
+            text: "【系统提示】本次执行时间即将耗尽，进入收尾结算窗口。请立即停止新的探测，"
+              + "将已经验证的资产、观察或线索调用 submit_findings 落盘，并调用 report_progress 收尾以便后续续跑。",
+          }],
+          source: { kind: "user" },
+        }));
+      } catch { /* 注入失败不阻断结算窗口等待 */ }
       settleTimer = setTimeout(() => finish(null, "timeout"), SETTLE_WINDOW_MS);
       if (typeof settleTimer.unref === "function") settleTimer.unref();
     }, timeoutMs);
@@ -193,6 +206,7 @@ async function awaitRunOutcome(ctx, run) {
     const error = new Error(failure.message || "模型回合失败");
     error.code = failure.code ?? (failure.status === 429 ? "rate_limit" : "provider_error");
     if (failure.status !== undefined) error.status = failure.status;
+    if (failure.retryAfterMs !== undefined) error.retryAfterMs = failure.retryAfterMs;
     error.runId = runId;
     error.endReason = formatTurnEndReason(turnEnd);
     throw error;
@@ -216,6 +230,14 @@ export function createDriver({ service, adapter, ctx, logger = null } = {}) {
   const pctx = service.pctx;
   const log = logger ?? service.pctx?.logger ?? { info: () => {}, warn: () => {}, error: () => {} };
 
+  /** 为每个项目分配隔离工作目录，防止 bash 产物与历史残留文件跨项目污染。 */
+  function projectWorkDir(projectId) {
+    const safe = String(projectId ?? "default").replace(/[^A-Za-z0-9._-]/g, "_");
+    const dir = join(service.dataDir, "projects", safe, "work");
+    try { mkdirSync(dir, { recursive: true }); } catch { /* 建目录失败时回退到 dataDir */ return service.dataDir; }
+    return dir;
+  }
+
   /** 待办 → 角色运行。只处理已接线且不需要额外参数的来源类型。 */
   /** planner 处理完用户消息后标记 handled，避免每轮 tick 重复入队。 */
   async function markMessageHandled(projectId, messageId) {
@@ -226,7 +248,14 @@ export function createDriver({ service, adapter, ctx, logger = null } = {}) {
     }).catch(() => {});
   }
 
+  async function ensurePlannerTodosLoaded(projectId) {
+    if (typeof service.loadPlannerTodoList === "function") {
+      await service.loadPlannerTodoList(projectId).catch(() => {});
+    }
+  }
+
   async function runOrchestratorItem(projectId, item) {
+    await ensurePlannerTodosLoaded(projectId);
     const found = await getMessage(pctx, { projectId, messageId: item.source_ref });
     const message = found?.message ?? found;
     if (!message) throw new Error(`driver: 待办引用的消息不存在：${item.source_ref}`);
@@ -243,7 +272,7 @@ export function createDriver({ service, adapter, ctx, logger = null } = {}) {
       commandId: driveRef(item),
       role: "planner",
       projectId,
-      cwd: service.dataDir,
+      cwd: projectWorkDir(projectId),
       actor: "planner-driver",
       opening: `${String(message.content ?? "(空消息)")}${intentLines}${plannerTodoBlock(service, projectId)}`,
     });
@@ -254,11 +283,12 @@ export function createDriver({ service, adapter, ctx, logger = null } = {}) {
 
   /** 规划请求 → Planner 原生运行（plan_runs.status=pending）。 */
   async function runPlannerItem(projectId, item) {
+    await ensurePlannerTodosLoaded(projectId);
     const run = await adapter.start({
       commandId: driveRef(item),
       role: "planner",
       projectId,
-      cwd: service.dataDir,
+      cwd: projectWorkDir(projectId),
       actor: "planner-driver",
       workRef: `plan_run:${item.source_ref}`,
       opening: `规划请求 ${item.source_ref}：请读取项目材料并提交计划（plan_run_id=${item.source_ref}）${plannerTodoBlock(service, projectId)}`,
@@ -271,11 +301,12 @@ export function createDriver({ service, adapter, ctx, logger = null } = {}) {
    * 用途是「队列静止时让 Planner 重新审视探索地图」，是否产出新意图由 Planner 决定。
    */
   async function runPlannerHeartbeat(projectId, item) {
+    await ensurePlannerTodosLoaded(projectId);
     const run = await adapter.start({
       commandId: driveRef(item),
       role: "planner",
       projectId,
-      cwd: service.dataDir,
+      cwd: projectWorkDir(projectId),
       actor: "planner-driver",
       workRef: `heartbeat:${item.source_ref}`,
       opening: "规划心跳：当前没有待执行意图，也没有活跃执行。请读取资产树与最近观察，判断探索是否仍有未覆盖方向；"
@@ -285,7 +316,6 @@ export function createDriver({ service, adapter, ctx, logger = null } = {}) {
     return awaitRunOutcome(ctx, run);
   }
 
-  /** 已租用的 Attempt → Worker 原生运行（attempt 模式绑定 attemptId+fencing）。 */
   /**
    * 已租用的 Attempt → Worker 原生运行（attempt 模式绑定 attemptId+fencing）。
    *
@@ -296,32 +326,38 @@ export function createDriver({ service, adapter, ctx, logger = null } = {}) {
    */
   async function runWorkerItem(projectId, item) {
     const store = await service.ready;
-    const attempt = await store.runSerial((db) => db
-      .prepare("SELECT id, intent_id, fencing_token, status, worker_id FROM attempts WHERE project_id = ? AND id = ?")
-      .get(projectId, item.source_ref));
+    // 单次事务完成 attempt/intent/anchors/credentials 读取，替代原先 4 次独立 BEGIN IMMEDIATE。
+    const loaded = await store.runSerial((db) => {
+      const attempt = db
+        .prepare("SELECT id, intent_id, fencing_token, status, worker_id FROM attempts WHERE project_id = ? AND id = ?")
+        .get(projectId, item.source_ref);
+      if (!attempt) return { attempt: null };
+      if (attempt.status !== "leased" && attempt.status !== "running") {
+        return { attempt, skipped: true };
+      }
+      const intent = db
+        .prepare(`SELECT question, success_criteria, deliverables, target_asset_ids, basis_refs
+                    FROM intents WHERE project_id = ? AND id = ?`)
+        .get(projectId, attempt.intent_id);
+      const anchorsBlock = renderAnchorsBlock(db, {
+        projectId,
+        targetAssetIds: parseIdList(intent?.target_asset_ids),
+        basisRefs: parseIdList(intent?.basis_refs),
+      });
+      const credentialsBlock = renderCredentialsBlock(db, { projectId });
+      return { attempt, intent, anchorsBlock, credentialsBlock, skipped: false };
+    });
+    const { attempt } = loaded;
     if (!attempt) throw new Error(`driver: Attempt 不存在：${item.source_ref}`);
-    if (attempt.status !== "leased" && attempt.status !== "running") {
+    if (loaded.skipped) {
       return { skipped: true, reason: `attempt 状态 ${attempt.status}` };
     }
-    const intent = await store.runSerial((db) => db
-      .prepare(`SELECT question, success_criteria, deliverables, target_asset_ids, basis_refs
-                  FROM intents WHERE project_id = ? AND id = ?`)
-      .get(projectId, attempt.intent_id));
+    const { intent, anchorsBlock, credentialsBlock } = loaded;
     let deliverables = [];
     try {
       const parsed = intent?.deliverables ? JSON.parse(intent.deliverables) : [];
       if (Array.isArray(parsed)) deliverables = parsed;
     } catch { deliverables = []; }
-    // 锚点（planner 声明的 target_asset_ids / basis_refs）进 system，与意图同位置：
-    // ARTEX agent/worker.go:400-417 把 intent.asset_ids 对应的资产实体直接拼进 sysBody，
-    // 这里把资产与依据记录解析成「编号 + 一行摘要」清单。此前这两个字段在库里躺着、
-    // 装配层从不读——精确指针由 planner 生产却到不了执行者，worker 只能拿泛指针自己摸索。
-    const anchorsBlock = await store.runSerial((db) => renderAnchorsBlock(db, {
-      projectId,
-      targetAssetIds: parseIdList(intent?.target_asset_ids),
-      basisRefs: parseIdList(intent?.basis_refs),
-    }));
-    const credentialsBlock = await store.runSerial((db) => renderCredentialsBlock(db, { projectId }));
     const intentBlock = buildWorkerIntentBlock({
       intentId: attempt.intent_id,
       question: intent?.question,
@@ -334,7 +370,7 @@ export function createDriver({ service, adapter, ctx, logger = null } = {}) {
       commandId: driveRef(item),
       role: "worker",
       projectId,
-      cwd: service.dataDir,
+      cwd: projectWorkDir(projectId),
       actor: attempt.worker_id ?? "worker-driver",
       workRef: `attempt:${attempt.id}`,
       attemptId: attempt.id,
@@ -356,7 +392,7 @@ export function createDriver({ service, adapter, ctx, logger = null } = {}) {
       commandId: driveRef(item),
       role: "reporter",
       projectId,
-      cwd: service.dataDir,
+      cwd: projectWorkDir(projectId),
       actor: "reporter-driver",
       workRef: `report:${item.source_ref}`,
       opening: `为漏洞 ${item.source_ref} 撰写详细报告：请读取该漏洞的完整证据与关联记录，按报告结构写成 Markdown 并保存。`,
@@ -367,18 +403,23 @@ export function createDriver({ service, adapter, ctx, logger = null } = {}) {
   /** 独立 PoC 复验 → Verifier 原生运行（verification_job 来源）。 */
   async function runVerifierItem(projectId, item) {
     const store = await service.ready;
-    const job = await store.runSerial((db) => db
-      .prepare(`SELECT id, subject_id, subject_kind, evidence_manifest_id, policy_id, policy_version, status
-                  FROM verification_jobs WHERE project_id = ? AND id = ?`)
-      .get(projectId, item.source_ref));
+    const loaded = await store.runSerial((db) => {
+      const job = db
+        .prepare(`SELECT id, subject_id, subject_kind, evidence_manifest_id, policy_id, policy_version, status
+                    FROM verification_jobs WHERE project_id = ? AND id = ?`)
+        .get(projectId, item.source_ref);
+      if (!job || job.status === "completed" || job.status === "superseded") return { job };
+      const vuln = db
+        .prepare("SELECT id, title, vuln_type, severity, status, review, location FROM vulnerabilities WHERE project_id = ? AND id = ?")
+        .get(projectId, job.subject_id);
+      const credsBlock = renderCredentialsBlock(db, { projectId });
+      return { job, vuln, credsBlock };
+    });
+    const { job, vuln, credsBlock } = loaded;
     if (!job) return { skipped: true, reason: `验证任务不存在：${item.source_ref}` };
     if (job.status === "completed" || job.status === "superseded") {
       return { skipped: true, reason: `验证任务已终态：${job.status}` };
     }
-    const vuln = await store.runSerial((db) => db
-      .prepare("SELECT id, title, vuln_type, severity, status, review, location FROM vulnerabilities WHERE project_id = ? AND id = ?")
-      .get(projectId, job.subject_id));
-    const credsBlock = renderCredentialsBlock(store.db, { projectId });
     const opening = [
       `请对以下漏洞执行**独立 PoC 复验**并调用 submit_verification_result 提交裁定：`,
       `- 验证任务（job_id）：${job.id}`,
@@ -395,7 +436,7 @@ export function createDriver({ service, adapter, ctx, logger = null } = {}) {
       commandId: driveRef(item),
       role: "verifier",
       projectId,
-      cwd: service.dataDir,
+      cwd: projectWorkDir(projectId),
       actor: "verifier-driver",
       workRef: `verification_job:${job.id}`,
       opening,
@@ -405,6 +446,7 @@ export function createDriver({ service, adapter, ctx, logger = null } = {}) {
 
   /** 新意图到达 → 规划者读取态势并决定是否补意图/派发。 */
   async function runPlannerIntent(projectId, item) {
+    await ensurePlannerTodosLoaded(projectId);
     const store = await service.ready;
     const intent = await store.runSerial((db) => db
       .prepare("SELECT id, question, status FROM intents WHERE project_id = ? AND id = ?")
@@ -413,7 +455,7 @@ export function createDriver({ service, adapter, ctx, logger = null } = {}) {
       commandId: driveRef(item),
       role: "planner",
       projectId,
-      cwd: service.dataDir,
+      cwd: projectWorkDir(projectId),
       actor: "planner-driver",
       workRef: `intent:${item.source_ref}`,
       opening: `新的可执行意图已到达，请读取态势后决定：直接派发执行、补充新的探索方向，或说明为何暂不推进。\n意图：${item.source_ref}（${intent?.status ?? "proposed"}）${intent?.question ?? ""}`
@@ -424,11 +466,12 @@ export function createDriver({ service, adapter, ctx, logger = null } = {}) {
 
   /** 新意图到达 → 主 agent 处理（保留：人机接口仅在被明确指派时使用）。 */
   async function runOrchestratorIntent(projectId, item) {
+    await ensurePlannerTodosLoaded(projectId);
     const run = await adapter.start({
       commandId: driveRef(item),
       role: "planner",
       projectId,
-      cwd: service.dataDir,
+      cwd: projectWorkDir(projectId),
       actor: "planner-driver",
       // work_ref 让调度器能看出「这个意图刚被协调过」，否则同一意图每 5s 重新入队。
       workRef: `intent:${item.source_ref}`,
@@ -440,6 +483,7 @@ export function createDriver({ service, adapter, ctx, logger = null } = {}) {
 
   /** 新 Worker 汇报到达 → 协调器处理回执，并按发现决定是否调整计划。 */
   async function runOrchestratorReport(projectId, item) {
+    await ensurePlannerTodosLoaded(projectId);
     const store = await service.ready;
     const report = await store.runSerial((db) => db
       .prepare(`SELECT id, intent_id, attempt_id, kind, actual_outcome, execution_status,
@@ -453,14 +497,29 @@ export function createDriver({ service, adapter, ctx, logger = null } = {}) {
     const intentRow = await store.runSerial((db) => db
       .prepare("SELECT status FROM intents WHERE project_id = ? AND id = ?")
       .get(projectId, report.intent_id));
+    // 有限就绪批消费（Bounded Ready-Drain）：不等待凑批，顺手附带当前已就绪的最多 3 份其它 pending 汇报，
+    // 减少并发波次下 Planner 串行冷启动次数；仅被 Planner 实际处理掉的汇报才会在结束后核销待办。
+    const extraReports = await store.runSerial((db) => db
+      .prepare(`SELECT id, intent_id, attempt_id, kind, actual_outcome, execution_status
+                  FROM worker_reports
+                 WHERE project_id = ? AND handling_status = 'pending' AND id != ?
+                 ORDER BY created_seq LIMIT 3`)
+      .all(projectId, report.id));
     const reviewHint = intentRow?.status === "awaiting_review"
       ? "该意图当前处于 awaiting_review（未声明交付物），请在 submit_decision 中附带 transition_intent（action=resolve 或 requeue）决定收口或重派。"
+      : "";
+    const extraBlock = extraReports.length > 0
+      ? [
+          "",
+          "同时已就绪的其它 Worker 汇报（可一并读取并在同轮规划/handle_report 中处置，未处理的将保留到下一轮）：",
+          ...extraReports.map((r) => `- ${r.id}（${r.kind}，意图 ${r.intent_id}，${r.execution_status || "未提供"}）：${String(r.actual_outcome || "未提供").slice(0, 120)}`),
+        ].join("\n")
       : "";
     const run = await adapter.start({
       commandId: driveRef(item),
       role: "planner",
       projectId,
-      cwd: service.dataDir,
+      cwd: projectWorkDir(projectId),
       actor: "planner-driver",
       workRef: `worker_report:${report.id}`,
       opening: [
@@ -472,13 +531,37 @@ export function createDriver({ service, adapter, ctx, logger = null } = {}) {
         `- Attempt：${report.attempt_id}`,
         `- 执行状态：${report.execution_status || "未提供"}`,
         `- 结果摘要：${report.actual_outcome || "未提供"}`,
+        extraBlock,
       ].filter(Boolean).join("\n") + plannerTodoBlock(service, projectId),
     });
-    return awaitRunOutcome(ctx, run);
+    const outcome = await awaitRunOutcome(ctx, run);
+    if (extraReports.length > 0) {
+      // 只把在数据库里确实已被 Planner 处置（不再是 pending）的附带汇报对应待办标为 done。
+      const handledIds = await store.runSerial((db) => db
+        .prepare(`SELECT id FROM worker_reports
+                   WHERE project_id = ? AND id IN (${extraReports.map(() => "?").join(",")})
+                     AND handling_status != 'pending'`)
+        .all(projectId, ...extraReports.map((r) => r.id))
+        .map((r) => r.id));
+      if (handledIds.length > 0) {
+        await store.runSerial((db) => {
+          const ts = new Date().toISOString();
+          for (const rid of handledIds) {
+            db.prepare(
+              `UPDATE runtime_work_items SET status = 'done', updated_at = ?
+                WHERE project_id = ? AND role = 'planner' AND source_kind = 'worker_report'
+                  AND source_ref = ? AND status = 'pending'`,
+            ).run(ts, projectId, rid);
+          }
+        }).catch(() => {});
+      }
+    }
+    return outcome;
   }
 
   /** 未覆盖资产分支 → 协调器请求定向规划或持久化搁置决定。 */
   async function runOrchestratorCoverageGap(projectId, item) {
+    await ensurePlannerTodosLoaded(projectId);
     const store = await service.ready;
     const asset = await store.runSerial((db) => db.prepare(
       `SELECT a.id, a.parent_asset_id, a.asset_type, a.canonical_key, a.original_input,
@@ -493,8 +576,8 @@ export function createDriver({ service, adapter, ctx, logger = null } = {}) {
     if (!asset) return { skipped: true, reason: "资产已不存在或已合并" };
     const disposition = await store.runSerial((db) => ({
       covered: db.prepare(
-        `SELECT 1 AS hit FROM intents i, json_each(i.target_asset_ids) target
-          WHERE i.project_id = ? AND target.value = ? LIMIT 1`,
+        `SELECT 1 AS hit FROM intent_target_assets
+          WHERE project_id = ? AND asset_id = ? LIMIT 1`,
       ).get(projectId, asset.id) !== undefined,
       historicallyCovered: db.prepare(
         `SELECT 1 AS hit FROM relations history
@@ -525,7 +608,7 @@ export function createDriver({ service, adapter, ctx, logger = null } = {}) {
       commandId: driveRef(item),
       role: "planner",
       projectId,
-      cwd: service.dataDir,
+      cwd: projectWorkDir(projectId),
       actor: "planner-driver",
       workRef: `coverage_gap:${asset.id}`,
       opening: [
@@ -543,8 +626,8 @@ export function createDriver({ service, adapter, ctx, logger = null } = {}) {
     const outcome = await awaitRunOutcome(ctx, run);
     const handled = await store.runSerial((db) => {
       const covered = db.prepare(
-        `SELECT 1 AS hit FROM intents i, json_each(i.target_asset_ids) target
-          WHERE i.project_id = ? AND target.value = ? LIMIT 1`,
+        `SELECT 1 AS hit FROM intent_target_assets
+          WHERE project_id = ? AND asset_id = ? LIMIT 1`,
       ).get(projectId, asset.id) !== undefined;
       const shelved = db.prepare(
         "SELECT 1 AS hit FROM branch_shelving WHERE project_id = ? AND branch_id = ? AND branch_kind = 'asset' AND status = 'shelved' LIMIT 1",
@@ -595,29 +678,6 @@ export function createDriver({ service, adapter, ctx, logger = null } = {}) {
     return row?.c ?? 0;
   }
 
-  /**
-   * Worker 并行度：读取项目 resource_policy.max_active_attempts。
-   * 未配置时用默认 8（与建项默认值一致），硬上限 16。
-   * @returns {Promise<number>} 1–16
-   */
-  async function workerConcurrency(projectId) {
-    const store = await service.ready;
-    const row = await store.runSerial((db) => db
-      .prepare("SELECT resource_policy FROM projects WHERE id = ?").get(projectId));
-    let policy = {};
-    try { policy = row?.resource_policy ? JSON.parse(row.resource_policy) : {}; } catch { policy = {}; }
-    const value = Number(policy.max_active_attempts);
-    if (!Number.isInteger(value) || value <= 0) return DEFAULT_ACTIVE_ATTEMPTS;
-    return Math.min(value, MAX_ACTIVE_ATTEMPTS);
-  }
-
-  /**
-   * 处理指定项目的待办（一次调用处理一轮，可安全重复）。
-   *
-   * Worker 按项目并发上限并行执行（每个运行有独立原生会话，写库仍走 runSerial 串行），
-   * 协调者保持单飞以避免待办风暴；规划者/复核者维持逐条处理。
-   * @returns {{ handled: number, failed: number, skipped: number }}
-   */
   /** 项目级 worker 并行上限：跟随 resource_policy.max_active_attempts（≥3 兜底）。 */
   async function workerParallelLimit(projectId) {
     try {
@@ -628,9 +688,9 @@ export function createDriver({ service, adapter, ctx, logger = null } = {}) {
       const configured = Number.isInteger(policy.max_active_attempts) && policy.max_active_attempts > 0
         ? policy.max_active_attempts
         : null;
-      return Math.max(3, configured ?? 3);
+      return Math.min(MAX_ACTIVE_ATTEMPTS, Math.max(3, configured ?? DEFAULT_ACTIVE_ATTEMPTS));
     } catch {
-      return 3;
+      return DEFAULT_ACTIVE_ATTEMPTS;
     }
   }
 
@@ -643,6 +703,44 @@ export function createDriver({ service, adapter, ctx, logger = null } = {}) {
     return new Set(rows.map((row) => row.work_ref).filter(Boolean));
   }
 
+  // 进程级 AIMD 并发控制器：按真实 Endpoint 聚合（跨项目共享 API 额度，避免 429 互殴）。
+  const AIMD_MAX_CONCURRENCY = 16;
+  const AIMD_MIN_CONCURRENCY = 2;
+  const aimdPool = new Map(); // throttleKey -> { cap: number, inFlight: number }
+  const aimdWaiters = new Map(); // throttleKey -> Set<`${projectId}:${role}`>
+  function aimdState(key) {
+    let entry = aimdPool.get(key);
+    if (!entry) {
+      entry = { cap: AIMD_MAX_CONCURRENCY, inFlight: 0 };
+      aimdPool.set(key, entry);
+    }
+    return entry;
+  }
+  function noteAimdWaiting(throttleKey, projectId, role) {
+    let set = aimdWaiters.get(throttleKey);
+    if (!set) {
+      set = new Set();
+      aimdWaiters.set(throttleKey, set);
+    }
+    set.add(`${projectId}:${role}`);
+  }
+  function wakeAimdWaiters(throttleKey) {
+    const set = aimdWaiters.get(throttleKey);
+    if (!set || set.size === 0) return;
+    aimdWaiters.delete(throttleKey);
+    for (const pair of set) {
+      const idx = pair.lastIndexOf(":");
+      if (idx <= 0) continue;
+      const pid = pair.slice(0, idx);
+      const r = pair.slice(idx + 1);
+      try { service.notifyWake?.(pid, [r]); } catch { /* 唤醒失败不影响后续兜底 */ }
+    }
+  }
+  async function resolveThrottleKey(projectId, role) {
+    const resolved = await service.resolveEndpointKey?.(projectId, role).catch(() => null);
+    return resolved || `${projectId}/${role}/driver`;
+  }
+
   /**
    * 处理指定项目的待办（一次调用处理一轮，可安全重复）。
    * worker 按项目并发上限并行驱动；其余角色串行，协调器保持单飞。
@@ -652,29 +750,37 @@ export function createDriver({ service, adapter, ctx, logger = null } = {}) {
     const handler = HANDLERS[`${role}/${item.source_kind}`];
     if (!handler) { result.skipped += 1; return "skipped"; }
     const providerKey = `${projectId}/${role}/driver`;
+    const throttleKey = await resolveThrottleKey(projectId, role);
+    const pool = aimdState(throttleKey);
+    pool.inFlight += 1;
     try {
       const started = await handler(projectId, item);
       // 自然终态收口：落真实 turn/end reason，避免把错误回合记成 converged。
       if (started?.run?.runId) {
         await adapter.finish(started.run.runId, { reason: started.endReason ?? "converged" });
         await recordProviderSuccess(pctx, providerKey).catch(() => {});
+        if (throttleKey !== providerKey) {
+          await recordProviderSuccess(pctx, throttleKey).catch(() => {});
+        }
+        // AIMD 加性恢复：成功完成一次运行，并发上限 +1（至多 16）。
+        pool.cap = Math.min(AIMD_MAX_CONCURRENCY, pool.cap + 1);
       }
       await completeWorkItem(pctx, { itemId: item.id, ownerGeneration, status: "done" });
       result.handled += 1;
       return "handled";
     } catch (error) {
       if (error?.runId) {
-        const failReason = error.endReason ?? `error:${String(error?.code ?? "unknown").toLowerCase()}`;
-        await adapter.finish(error.runId, { reason: failReason }).catch(() => {});
+        if (error?.code === "timeout") {
+          // 超时必须真正取消底层 Agent 与在途流/子进程，否则后台继续运行造成僵尸双跑。
+          await adapter.cancel(error.runId, { cause: "timeout" }).catch(() => {});
+        } else {
+          const failReason = error.endReason ?? `error:${String(error?.code ?? "unknown").toLowerCase()}`;
+          await adapter.finish(error.runId, { reason: failReason }).catch(() => {});
+        }
       }
-      try {
-        const { appendFileSync } = await import("node:fs");
-        appendFileSync("/tmp/exploration-driver.log", JSON.stringify({
-          at: new Date().toISOString(), projectId, role, sourceKind: item.source_kind,
-          itemId: item.id, code: error?.code, message: String(error?.message ?? error).slice(0, 400),
-          stack: String(error?.stack ?? "").split("\n").slice(0, 4).join(" | "),
-        }) + "\n");
-      } catch { /* 诊断日志失败不影响调度 */ }
+      log.warn?.(
+        `exploration-driver: ${role}/${item.source_kind} (${item.id}) 失败 [${error?.code ?? "unknown"}]: ${String(error?.message ?? error).slice(0, 400)}`,
+      );
       const classification = classifyFailure({
         code: error?.code,
         status: error?.status,
@@ -685,7 +791,15 @@ export function createDriver({ service, adapter, ctx, logger = null } = {}) {
         const errorKind = classification.needsUser
           ? String(error?.code || "auth_error").toLowerCase()
           : String(error?.code || (error?.status === 429 ? "rate_limit" : "provider_error")).toLowerCase();
-        const recorded = await recordProviderFailure(pctx, providerKey, errorKind).catch(() => null);
+        const retryAfterMs = Number.isFinite(error?.retryAfterMs) ? error.retryAfterMs : null;
+        const recorded = await recordProviderFailure(pctx, providerKey, errorKind, { retryAfterMs }).catch(() => null);
+        if (throttleKey !== providerKey) {
+          await recordProviderFailure(pctx, throttleKey, errorKind, { retryAfterMs }).catch(() => null);
+        }
+        // AIMD 乘性降半：发生限流或通道超时时减半并发槽位，避免多项目齐发雪崩。
+        if (!classification.needsUser) {
+          pool.cap = Math.max(AIMD_MIN_CONCURRENCY, Math.floor(pool.cap / 2));
+        }
         const next = recorded?.next_retry_at
           ?? new Date(Date.now() + (recorded?.needs_user ? 5 * 60_000 : RETRY_DELAY_MS)).toISOString();
         await releaseWorkItem(pctx, { itemId: item.id, ownerGeneration, nextEligibleAt: next });
@@ -706,12 +820,28 @@ export function createDriver({ service, adapter, ctx, logger = null } = {}) {
       result.failed += 1;
       // 不向调用方抛出：并行分支里一个失败不应中断其它待办的处理。
       return "failed";
+    } finally {
+      pool.inFlight = Math.max(0, pool.inFlight - 1);
+      if (pool.inFlight < pool.cap) {
+        wakeAimdWaiters(throttleKey);
+      }
     }
   }
 
   async function roleInBackoff(projectId, role) {
     const backoff = await providerInBackoff(pctx, `${projectId}/${role}/driver`).catch(() => ({ in_backoff: false }));
-    return Boolean(backoff?.in_backoff);
+    if (backoff?.in_backoff) return true;
+    const throttleKey = await resolveThrottleKey(projectId, role);
+    if (throttleKey !== `${projectId}/${role}/driver`) {
+      const epBackoff = await providerInBackoff(pctx, throttleKey).catch(() => ({ in_backoff: false }));
+      if (epBackoff?.in_backoff) return true;
+    }
+    const pool = aimdState(throttleKey);
+    if (pool.inFlight >= pool.cap) {
+      noteAimdWaiting(throttleKey, projectId, role);
+      return true;
+    }
+    return false;
   }
 
   async function runOnce(projectId, ownerGeneration) {
@@ -764,7 +894,7 @@ export function createDriver({ service, adapter, ctx, logger = null } = {}) {
     if (branchTasks.length > 0) await Promise.all(branchTasks);
     // 自我推进：本轮驱动完成后请求下一轮调度。没有这一步，队列里剩余的待办
     // 要等下一个 tick 才被看到，长任务串行时吞吐会被 tick 间隔拖慢。
-    try { service.scheduler?.kick?.("driver_done"); } catch { /* 未装配 scheduler 时忽略 */ }
+    try { service.scheduler?.kick?.("driver_done", { projectId }); } catch { /* 未装配 scheduler 时忽略 */ }
     return result;
   }
 
@@ -801,6 +931,9 @@ export function createDriver({ service, adapter, ctx, logger = null } = {}) {
       await processItem(projectId, role, item, ownerGeneration, result);
     }
     if (result.failed > 0) log.warn?.(`exploration-driver: ${name} 处理失败 ${result.failed} 项`);
+    if (result.handled > 0) {
+      try { service.scheduler?.kick?.(`${role}_done`, { projectId }); } catch { /* 未装配 scheduler 时忽略 */ }
+    }
     return result.handled > 0 || result.skipped > 0;
   }
 

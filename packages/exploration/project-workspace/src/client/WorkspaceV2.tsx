@@ -357,6 +357,7 @@ export function ProjectWorkspaceMain({ t }: WorkspaceProps): React.ReactElement 
   const feedCursor = useRef(0)
   const feedGeneration = useRef(0)
   const feedKick = useRef<(() => void) | null>(null)
+  const unreadKick = useRef<(() => void) | null>(null)
 
   const loadProjects = useCallback(async () => {
     try {
@@ -500,6 +501,7 @@ export function ProjectWorkspaceMain({ t }: WorkspaceProps): React.ReactElement 
     let cancelled = false
     let timer: number | undefined
     let inFlight = false
+    let pending = false
     const controller = new AbortController()
 
     const query = (after: number, tail = false): string => {
@@ -514,7 +516,15 @@ export function ProjectWorkspaceMain({ t }: WorkspaceProps): React.ReactElement 
     }
 
     const poll = async (): Promise<void> => {
-      if (cancelled || inFlight) return
+      if (cancelled) return
+      if (inFlight) {
+        pending = true
+        return
+      }
+      if (timer !== undefined) {
+        window.clearTimeout(timer)
+        timer = undefined
+      }
       inFlight = true
       try {
         let guard = 0
@@ -553,7 +563,14 @@ export function ProjectWorkspaceMain({ t }: WorkspaceProps): React.ReactElement 
         }))
       } finally {
         inFlight = false
-        if (!cancelled) timer = window.setTimeout(() => { void poll() }, 2000)
+        if (!cancelled) {
+          if (pending) {
+            pending = false
+            void poll()
+          } else {
+            timer = window.setTimeout(() => { void poll() }, typeof EventSource !== 'undefined' ? 20_000 : 2_000)
+          }
+        }
       }
     }
 
@@ -631,18 +648,29 @@ export function ProjectWorkspaceMain({ t }: WorkspaceProps): React.ReactElement 
     viewport.scrollTop = viewport.scrollHeight
   }, [entries])
 
-  // 未读数是「阅读位置」的投影，不代表连接状态；与主群轮询相互独立。
+  // 未读数是「阅读位置」的投影，不代表连接状态；SSE 推送触发即时刷新，仅保留兜底心跳。
   useEffect(() => {
     if (selected === null) return
     let cancelled = false
+    let inFlight = false
+    let pending = false
+    const controller = new AbortController()
     const tick = (): void => {
-      void request<{ unread: number }>(`/projects/${selected}/read?user=user`)
+      if (cancelled) return
+      if (inFlight) { pending = true; return }
+      inFlight = true
+      void request<{ unread: number }>(`/projects/${selected}/read?user=user`, { signal: controller.signal })
         .then((position) => { if (!cancelled) setUnread(position.unread) })
         .catch(() => undefined)
+        .finally(() => {
+          inFlight = false
+          if (pending && !cancelled) { pending = false; tick() }
+        })
     }
+    unreadKick.current = tick
     tick()
-    const timer = setInterval(tick, 3000)
-    return () => { cancelled = true; clearInterval(timer) }
+    const timer = window.setInterval(tick, typeof EventSource !== 'undefined' ? 30_000 : 3_000)
+    return () => { cancelled = true; unreadKick.current = null; controller.abort(); window.clearInterval(timer) }
   }, [selected])
 
   const closeStream = useCallback((): void => {
@@ -987,19 +1015,64 @@ export function ProjectWorkspaceMain({ t }: WorkspaceProps): React.ReactElement 
   }, [shellTree])
   const shellOpenTasks = shellTree?.stats.open_tasks ?? 0
 
-  /* 五角色状态（拓扑图与成员列表用）。 */
+  const rolesKick = useRef<(() => void) | null>(null)
+  const pulseKick = useRef<(() => void) | null>(null)
+
+  /* 项目级 SSE 实时推送：合并高频 invalidate 脉冲（100ms 尾防抖），立刻刷新动态、角色状态、未读与脉搏。 */
+  useEffect(() => {
+    if (selected === null || typeof EventSource === 'undefined') return
+    const source = new EventSource(`${BASE}/projects/${encodeURIComponent(selected)}/events`)
+    let debounceTimer: number | undefined
+    const flush = (): void => {
+      debounceTimer = undefined
+      feedKick.current?.()
+      rolesKick.current?.()
+      pulseKick.current?.()
+      unreadKick.current?.()
+    }
+    source.onmessage = (event) => {
+      try {
+        const frame = JSON.parse(event.data) as { type?: string }
+        if (frame?.type === 'invalidate' && debounceTimer === undefined) {
+          debounceTimer = window.setTimeout(flush, 100)
+        }
+      } catch {
+        // 忽略非 JSON 帧
+      }
+    }
+    return () => {
+      if (debounceTimer !== undefined) window.clearTimeout(debounceTimer)
+      source.close()
+    }
+  }, [selected])
+
+  /* 六角色状态（拓扑图与成员列表用）。 */
   const [roleRuns, setRoleRuns] = useState<Array<{ role: string; status: string; runs: number }>>([])
   useEffect(() => {
     if (selected === null) { setRoleRuns([]); return }
     let cancelled = false
+    let inFlight = false
+    let pending = false
+    const controller = new AbortController()
     const load = (): void => {
-      void request<{ roles: Array<{ role: string; status: string; runs: number }> }>(`/projects/${selected}/roles`)
+      if (cancelled) return
+      if (inFlight) { pending = true; return }
+      inFlight = true
+      void request<{ roles: Array<{ role: string; status: string; runs: number }> }>(
+        `/projects/${selected}/roles`,
+        { signal: controller.signal },
+      )
         .then((body) => { if (!cancelled) setRoleRuns(body.roles) })
         .catch(() => {})
+        .finally(() => {
+          inFlight = false
+          if (pending && !cancelled) { pending = false; load() }
+        })
     }
+    rolesKick.current = load
     load()
-    const timer = window.setInterval(load, 8000)
-    return () => { cancelled = true; window.clearInterval(timer) }
+    const timer = window.setInterval(load, typeof EventSource !== 'undefined' ? 30_000 : 8_000)
+    return () => { cancelled = true; rolesKick.current = null; controller.abort(); window.clearInterval(timer) }
   }, [selected])
 
   /* 实时脉搏：让用户看出系统在动（采集速率 / 活跃执行 / 最近产出）。 */
@@ -1016,14 +1089,25 @@ export function ProjectWorkspaceMain({ t }: WorkspaceProps): React.ReactElement 
   useEffect(() => {
     if (selected === null) { setPulse(null); return }
     let cancelled = false
+    let inFlight = false
+    let pending = false
+    const controller = new AbortController()
     const load = (): void => {
-      void request<typeof pulse & object>(`/projects/${selected}/pulse?window=5`)
+      if (cancelled) return
+      if (inFlight) { pending = true; return }
+      inFlight = true
+      void request<typeof pulse & object>(`/projects/${selected}/pulse?window=5`, { signal: controller.signal })
         .then((body) => { if (!cancelled) setPulse(body) })
         .catch(() => { /* 脉搏失败不影响主视图 */ })
+        .finally(() => {
+          inFlight = false
+          if (pending && !cancelled) { pending = false; load() }
+        })
     }
+    pulseKick.current = load
     load()
-    const timer = window.setInterval(load, 4000)
-    return () => { cancelled = true; window.clearInterval(timer) }
+    const timer = window.setInterval(load, typeof EventSource !== 'undefined' ? 25_000 : 4_000)
+    return () => { cancelled = true; pulseKick.current = null; controller.abort(); window.clearInterval(timer) }
   }, [selected])
 
   const roleState = (role: string): { status: string; runs: number } => {

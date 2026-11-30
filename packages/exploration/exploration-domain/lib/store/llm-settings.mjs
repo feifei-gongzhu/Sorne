@@ -20,7 +20,7 @@ import { join } from "node:path";
 import { apiError } from "../errors.mjs";
 
 export const LLM_FILE_NAME = "llm.json";
-export const LLM_ROLES = Object.freeze(["main", "goals", "planner", "worker", "reporter"]);
+export const LLM_ROLES = Object.freeze(["main", "goals", "planner", "worker", "reporter", "verifier"]);
 
 const MAX_NOTE = 2000;
 

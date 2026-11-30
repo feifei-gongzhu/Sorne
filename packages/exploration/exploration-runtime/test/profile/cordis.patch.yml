@@ -68,3 +68,11 @@
     name: Exploration reporter
     plugins:
       - name: '@deepseek-ai/exploration-runtime/role-reporter'
+
+- id: preset-exploration-verifier
+  name: '@deepseek-ai/dsh-agent-preset'
+  config:
+    id: exploration-verifier
+    name: Exploration verifier
+    plugins:
+      - name: '@deepseek-ai/exploration-runtime/role-verifier'

@@ -16,13 +16,14 @@ import { listUnanchoredAssets } from "./ref-briefs.mjs";
 
 const ROLES = Object.freeze(["main", "goals", "planner", "worker", "reporter", "verifier"]);
 
-/** 角色默认预算（token 近似：字符数 / 4）。 */
+/** 角色默认预算（按中英混合真实 Token 估算重标定，保证长程任务 PTT/依据/缺口不塌缩）。 */
 export const ROLE_BUDGETS = Object.freeze({
-  main: 4_000,
-  goals: 4_000,
-  planner: 6_000,
-  worker: 8_000,
-  reporter: 6_000,
+  main: 8_000,
+  goals: 8_000,
+  planner: 14_000,
+  worker: 16_000,
+  reporter: 12_000,
+  verifier: 12_000,
 });
 
 const PRIORITY = Object.freeze({
@@ -69,8 +70,16 @@ function renderOmittedEntry(item) {
   return `- ${item.key}: ${item.reason}；入口：${entries.join("、")}${tail}`;
 }
 
-function estimateTokens(text) {
-  return Math.ceil(String(text ?? "").length / 4);
+/** 中英混合 Token 估算：非 ASCII（中文等）约 1.4 字符/token，ASCII 约 4 字符/token。 */
+export function estimateTokens(text) {
+  const s = String(text ?? "");
+  if (s.length === 0) return 0;
+  let nonAscii = 0;
+  for (let i = 0; i < s.length; i += 1) {
+    if (s.charCodeAt(i) > 0x7f) nonAscii += 1;
+  }
+  const ascii = s.length - nonAscii;
+  return Math.ceil(nonAscii / 1.4 + ascii / 4);
 }
 
 /**
@@ -129,7 +138,7 @@ export async function buildContextEnvelope(pctx, {
       text: [
         `项目：${project.name}（${project.id}，状态 ${project.status}）`,
         `目标：${project.task || project.description || "（未填写，需 Planner 从材料确认）"}`,
-        `授权范围版本：${scope ? `${scope.id}@rev${scope.revision}` : "（无范围版本）"}`,
+        `授权范围版本：${scope ? `${scope.id}（v${scope.revision}）` : "（无范围版本）"}`,
       ].join("\n"),
     });
     if (requirement) {
@@ -286,11 +295,18 @@ export async function buildContextEnvelope(pctx, {
       }
     }
 
-    // 阅读入口（不展开内容）。
+    // 阅读入口（不展开内容；小规模项目提示 worker 可跳过读树直接探测，省 1 轮往返）。
+    const assetCountRow = db.prepare(
+      "SELECT COUNT(*) AS c FROM assets WHERE project_id = ? AND merged_into IS NULL",
+    ).get(projectId);
+    const assetCount = assetCountRow?.c ?? 0;
+    const fastHint = role === "worker" && assetCount <= 10
+      ? `（当前资产较少仅 ${assetCount} 个：若目标地址已明确，可直接探测，无需先调 read_asset_tree）`
+      : "";
     sections.push({
       key: "reading",
       priority: PRIORITY.reading,
-      text: "阅读入口：read_open / read_children / read_search / read_follow / read_parent / read_evidence_slice；书签 bookmark_read。",
+      text: `阅读入口：read_open / read_children / read_search / read_follow / read_parent / read_evidence_slice；书签 bookmark_read。${fastHint}`,
     });
 
     // 预算裁剪：按优先级从低到高丢弃，记录省略原因与保留 ID。

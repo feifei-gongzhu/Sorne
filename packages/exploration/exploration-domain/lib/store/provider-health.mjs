@@ -48,17 +48,23 @@ export async function resetProviderForRetry(pctx, providerKey) {
   });
 }
 
-export async function recordProviderFailure(pctx, providerKey, errorKind) {
+export async function recordProviderFailure(pctx, providerKey, errorKind, { retryAfterMs = null } = {}) {
   const store = await getStore(pctx);
   return store.runSerial((db) => {
     const now = Date.now();
     const nowIso = new Date(now).toISOString();
     const prev = db.prepare("SELECT consecutive_failures FROM provider_health WHERE provider_key = ?").get(providerKey);
     const failures = (prev ? prev.consecutive_failures : 0) + 1;
-    // 认证/配置错误：重试无用，不设退避窗（等用户改配置），但记录故障供界面显示。
-    const nextRetryAt = NO_RETRY_KINDS.has(errorKind)
-      ? null
-      : new Date(now + Math.min(BACKOFF_BASE_MS * failures, BACKOFF_MAX_MS)).toISOString();
+    let delayMs = null;
+    if (!NO_RETRY_KINDS.has(errorKind)) {
+      const baseDelay = Number.isFinite(retryAfterMs) && retryAfterMs > 0
+        ? Math.min(BACKOFF_MAX_MS, retryAfterMs)
+        : Math.min(BACKOFF_BASE_MS * failures, BACKOFF_MAX_MS);
+      // 加入 ±25% 随机抖动（Jitter），防止多并发 Worker 在退避到期那一毫秒齐发惊群。
+      const jitter = 0.75 + Math.random() * 0.5;
+      delayMs = Math.max(1_000, Math.round(baseDelay * jitter));
+    }
+    const nextRetryAt = delayMs === null ? null : new Date(now + delayMs).toISOString();
     db.prepare(
       `INSERT INTO provider_health (id, provider_key, last_error_at, last_error_kind, consecutive_failures, next_retry_at, updated_at)
        VALUES (?, ?, ?, ?, ?, ?, ?)

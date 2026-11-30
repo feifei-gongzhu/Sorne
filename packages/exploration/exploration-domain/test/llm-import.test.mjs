@@ -48,15 +48,16 @@ const BASE_CONFIG = {
   per_role: { reporter: { model: "deepseek-verify" } },
 };
 
-test("llm.json 导入：五角色绑定落库、per_role 覆盖 reporter、options 只含非密钥字段", async () => {
+test("llm.json 导入：六角色绑定落库、per_role 覆盖 reporter、options 只含非密钥字段", async () => {
   const env = await setup("basic", BASE_CONFIG);
   try {
     const sink = sinkCapturing();
     const result = await importLlmJson(env.pctx, { projectId: env.projectId, writeCredential: sink.write });
     assert.equal(result.imported, true);
-    assert.equal(result.bindings.length, 5);
+    assert.equal(result.bindings.length, 6);
     const byRole = Object.fromEntries(result.bindings.map((b) => [b.role, b]));
     assert.equal(byRole.worker.model, "deepseek-flash");
+    assert.equal(byRole.verifier.model, "deepseek-flash");
     assert.equal(byRole.reporter.model, "deepseek-verify", "per_role 覆盖生效（同 model.mjs resolveEffectiveConfig 优先级）");
     assert.deepEqual(byRole.worker.options, { baseUrl: "https://api.test/v1" });
     assert.equal(result.credential_ref, "cred:llm-json:test-handle");
@@ -79,7 +80,7 @@ test("脱敏：返回值与落库行均不含 apiKey 明文；sink 恰好收到�
 
     // 落库行全量扫描：role_model_bindings（本段唯一落库面）不含明文。
     const { bindings } = await listRoleModelBindings(env.pctx, { projectId: env.projectId });
-    assert.equal(bindings.length, 5);
+    assert.equal(bindings.length, 6);
     assert.equal(JSON.stringify(bindings).includes(SECRET), false, "落库记录不得含密钥明文");
     const rawRows = env.store.db.prepare("SELECT * FROM role_model_bindings").all();
     assert.equal(JSON.stringify(rawRows).includes(SECRET), false);
@@ -125,7 +126,7 @@ test("含 apiKey 未注入 sink → PRECONDITION_INVALID 且零落库；无 apiK
     assert.equal(result.imported, true);
     assert.equal(result.credential_ref, null);
     assert.equal(result.api_key_fingerprint, null);
-    assert.equal(result.bindings.length, 5);
+    assert.equal(result.bindings.length, 6);
   } finally {
     noKey.cleanup();
   }

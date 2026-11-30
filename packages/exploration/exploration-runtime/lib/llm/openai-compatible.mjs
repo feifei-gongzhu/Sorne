@@ -15,7 +15,9 @@ import { DEFAULT_MODEL_API_TYPE, normalizeModelApiType } from "@deepseek-ai/expl
 
 const ROLE_PREFIX = "exploration:";
 const ANTHROPIC_VERSION = "2023-06-01";
-const DEFAULT_ANTHROPIC_MAX_TOKENS = 4096;
+const DEFAULT_ANTHROPIC_MAX_TOKENS = 8192;
+const DEFAULT_FIRST_BYTE_TIMEOUT_MS = 90_000;
+const DEFAULT_STREAM_IDLE_TIMEOUT_MS = 60_000;
 
 /** 由 provider key 解析出项目与角色。 */
 export function parseExplorationProvider(provider) {
@@ -77,12 +79,17 @@ export function toOpenAiMessages(options) {
     }
     if (message.role === "assistant") {
       const text = textOf(message.content);
+      const reasoning = (message.content ?? [])
+        .filter((block) => block?.type === "reasoning" && typeof block.text === "string")
+        .map((block) => block.text)
+        .join("");
       const calls = (message.content ?? [])
         .filter((block) => block?.type === "tool-call")
         .map((block) => ({ id: String(block.id), type: "function", function: { name: block.name, arguments: block.arguments } }));
       out.push({
         role: "assistant",
         content: text === "" ? null : text,
+        ...(reasoning !== "" ? { reasoning_content: reasoning } : {}),
         ...(calls.length > 0 ? { tool_calls: calls } : {}),
       });
       continue;
@@ -217,20 +224,34 @@ export function toAnthropicMessages(options) {
       ]);
     }
   }
+  if (messages.length > 0) {
+    const lastMsg = messages[messages.length - 1];
+    const lastBlock = lastMsg?.content?.[lastMsg.content.length - 1];
+    if (lastBlock && typeof lastBlock === "object") {
+      lastBlock.cache_control = { type: "ephemeral" };
+    }
+  }
+  const systemText = systemParts.join("\n\n");
   return {
-    system: systemParts.length > 0 ? systemParts.join("\n\n") : undefined,
+    system: systemText !== ""
+      ? [{ type: "text", text: systemText, cache_control: { type: "ephemeral" } }]
+      : undefined,
     messages,
   };
 }
 
 function toAnthropicTools(tools) {
-  return (tools ?? []).map((tool) => ({
+  const mapped = (tools ?? []).map((tool) => ({
     name: tool.name,
     description: tool.description ?? "",
     input_schema: tool.parameters && typeof tool.parameters === "object"
       ? tool.parameters
       : { type: "object", properties: {} },
   }));
+  if (mapped.length > 0) {
+    mapped[mapped.length - 1].cache_control = { type: "ephemeral" };
+  }
+  return mapped;
 }
 
 /** 构造连接测试请求（按协议生成最小非流式 ping 请求）。 */
@@ -282,8 +303,8 @@ export function buildTestConnectionRequest({ baseUrl, apiKey, model, apiType = D
   };
 }
 
-/** 逐事件读取 SSE 流，返回 `{ event, data }`。 */
-async function* readSseEvents(body) {
+/** 逐事件读取 SSE 流，返回 `{ event, data }`；支持块间空闲超时看门狗。 */
+async function* readSseEvents(body, watchdog = null) {
   const decoder = new TextDecoder();
   let buffer = "";
   let currentEvent = null;
@@ -300,22 +321,35 @@ async function* readSseEvents(body) {
     return payload;
   };
 
-  for await (const chunk of body) {
-    buffer += decoder.decode(chunk, { stream: true });
-    let index = buffer.indexOf("\n");
-    while (index >= 0) {
-      const line = buffer.slice(0, index).replace(/\r$/, "");
-      buffer = buffer.slice(index + 1);
-      if (line === "") {
-        const evt = flush();
-        if (evt) yield evt;
-      } else if (line.startsWith("event:")) {
-        currentEvent = line.slice(6).trim();
-      } else if (line.startsWith("data:")) {
-        dataLines.push(line.slice(5).trimStart());
+  try {
+    for await (const chunk of body) {
+      watchdog?.beat?.();
+      buffer += decoder.decode(chunk, { stream: true });
+      let index = buffer.indexOf("\n");
+      while (index >= 0) {
+        const line = buffer.slice(0, index).replace(/\r$/, "");
+        buffer = buffer.slice(index + 1);
+        if (line === "") {
+          const evt = flush();
+          if (evt) yield evt;
+        } else if (line.startsWith("event:")) {
+          currentEvent = line.slice(6).trim();
+        } else if (line.startsWith("data:")) {
+          dataLines.push(line.slice(5).trimStart());
+        }
+        index = buffer.indexOf("\n");
       }
-      index = buffer.indexOf("\n");
     }
+  } catch (error) {
+    if (watchdog?.timedOut?.()) {
+      throw makeProviderError(
+        `provider 流式读取空闲超时（>${Math.round(watchdog.idleTimeoutMs / 1000)}s 无新数据）`,
+        { code: "provider_timeout" },
+      );
+    }
+    throw error;
+  } finally {
+    watchdog?.stop?.();
   }
   const rest = buffer.replace(/\r$/, "");
   if (rest.startsWith("data:")) dataLines.push(rest.slice(5).trimStart());
@@ -323,28 +357,105 @@ async function* readSseEvents(body) {
   if (trailing) yield trailing;
 }
 
-function makeProviderError(message, { code = "provider_error", status } = {}) {
+function makeProviderError(message, { code = "provider_error", status, retryAfterMs } = {}) {
   const error = new Error(message);
   error.name = "ProviderError";
   error.code = code;
   if (status !== undefined) error.status = status;
+  if (retryAfterMs !== undefined) error.retryAfterMs = retryAfterMs;
   return error;
 }
 
-async function fetchStream(url, headers, body, signal) {
+function parseRetryAfterMs(headerValue) {
+  if (!headerValue || typeof headerValue !== "string") return undefined;
+  const trimmed = headerValue.trim();
+  const seconds = Number(trimmed);
+  if (Number.isFinite(seconds) && seconds >= 0) {
+    return Math.min(10 * 60_000, Math.round(seconds * 1000));
+  }
+  const dateMs = Date.parse(trimmed);
+  if (Number.isFinite(dateMs)) {
+    return Math.min(10 * 60_000, Math.max(0, dateMs - Date.now()));
+  }
+  return undefined;
+}
+
+function createStreamWatchdog(externalSignal, {
+  firstByteTimeoutMs = DEFAULT_FIRST_BYTE_TIMEOUT_MS,
+  idleTimeoutMs = DEFAULT_STREAM_IDLE_TIMEOUT_MS,
+} = {}) {
+  const controller = new AbortController();
+  let timedOutReason = null;
+  let timer = null;
+  let receivedFirstByte = false;
+
+  const arm = (ms, label) => {
+    if (timer) clearTimeout(timer);
+    if (!Number.isFinite(ms) || ms <= 0) return;
+    timer = setTimeout(() => {
+      timedOutReason = label;
+      controller.abort(new Error(label));
+    }, ms);
+    if (typeof timer.unref === "function") timer.unref();
+  };
+
+  const onExternalAbort = () => {
+    if (timer) clearTimeout(timer);
+    controller.abort(externalSignal?.reason);
+  };
+  if (externalSignal) {
+    if (externalSignal.aborted) {
+      controller.abort(externalSignal.reason);
+    } else {
+      externalSignal.addEventListener("abort", onExternalAbort, { once: true });
+    }
+  }
+  arm(firstByteTimeoutMs, "first_byte_timeout");
+
+  return {
+    signal: controller.signal,
+    idleTimeoutMs,
+    beat() {
+      receivedFirstByte = true;
+      arm(idleTimeoutMs, "stream_idle_timeout");
+    },
+    timedOut() {
+      return timedOutReason !== null;
+    },
+    timedOutPhase() {
+      return timedOutReason ?? (receivedFirstByte ? "stream_idle_timeout" : "first_byte_timeout");
+    },
+    stop() {
+      if (timer) { clearTimeout(timer); timer = null; }
+      if (externalSignal) externalSignal.removeEventListener("abort", onExternalAbort);
+    },
+  };
+}
+
+async function fetchStream(url, headers, body, signal, timeoutOptions = {}) {
+  const watchdog = createStreamWatchdog(signal, timeoutOptions);
   let response;
   try {
     response = await fetch(url, {
       method: "POST",
       headers,
       body: JSON.stringify(body),
-      signal,
+      signal: watchdog.signal,
     });
   } catch (cause) {
+    watchdog.stop();
+    if (watchdog.timedOut()) {
+      throw makeProviderError(
+        `provider 首字节响应超时（>${Math.round((timeoutOptions.firstByteTimeoutMs ?? DEFAULT_FIRST_BYTE_TIMEOUT_MS) / 1000)}s）`,
+        { code: "provider_timeout" },
+      );
+    }
     throw makeProviderError(`provider 连接失败：${cause?.message ?? String(cause)}`, { code: "provider_error" });
   }
   if (!response.ok) {
+    watchdog.stop();
     const detail = await response.text().catch(() => "");
+    const retryAfterMs = response.status === 429 ? parseRetryAfterMs(response.headers.get("retry-after")) : undefined;
     const code = response.status === 429
       ? "rate_limit"
       : response.status === 401 || response.status === 403
@@ -352,19 +463,31 @@ async function fetchStream(url, headers, body, signal) {
         : response.status >= 500
           ? "provider_error"
           : "target_error";
-    throw makeProviderError(`provider ${response.status}: ${detail.slice(0, 400)}`, { code, status: response.status });
+    throw makeProviderError(`provider ${response.status}: ${detail.slice(0, 400)}`, {
+      code,
+      status: response.status,
+      retryAfterMs,
+    });
   }
   if (response.body === null) {
+    watchdog.stop();
     throw makeProviderError("provider returned no body", { code: "provider_error" });
   }
-  return response.body;
+  // 响应头已到达，切换到块间空闲超时等待首个 chunk。
+  watchdog.beat();
+  return { streamBody: response.body, watchdog };
 }
+
+/** 记录不支持 stream_options 的兼容端点，避免每次请求多一次 400 往返。 */
+const endpointsWithoutStreamOptions = new Set();
 
 async function* streamOpenAiChat(connection, options) {
   const url = resolveEndpointUrl(connection.baseUrl, "openai_chat");
+  const sendStreamOptions = !endpointsWithoutStreamOptions.has(url);
   const body = {
     model: options.model,
     stream: true,
+    ...(sendStreamOptions ? { stream_options: { include_usage: true } } : {}),
     messages: toOpenAiMessages(options),
     ...(options.temperature !== undefined ? { temperature: options.temperature } : {}),
     ...(options.maxTokens !== undefined ? { max_tokens: options.maxTokens } : {}),
@@ -373,29 +496,52 @@ async function* streamOpenAiChat(connection, options) {
   const tools = toOpenAiTools(options.tools);
   if (tools.length > 0) body.tools = tools;
 
-  const streamBody = await fetchStream(
-    url,
-    {
-      "content-type": "application/json",
-      authorization: `Bearer ${connection.apiKey}`,
-    },
-    body,
-    options.signal,
-  );
+  const headers = {
+    "content-type": "application/json",
+    authorization: `Bearer ${connection.apiKey}`,
+  };
+  let fetched;
+  try {
+    fetched = await fetchStream(url, headers, body, options.signal);
+  } catch (error) {
+    if (
+      sendStreamOptions
+      && error?.status === 400
+      && /stream_options|unknown|unrecognized|extra_forbidden|unexpected/i.test(String(error?.message ?? ""))
+    ) {
+      endpointsWithoutStreamOptions.add(url);
+      delete body.stream_options;
+      fetched = await fetchStream(url, headers, body, options.signal);
+    } else {
+      throw error;
+    }
+  }
+  const { streamBody, watchdog } = fetched;
 
   let blockIndex = 0;
+  let reasoningIndex = -1;
+  let reasoningText = "";
   let textIndex = -1;
   let text = "";
   const calls = new Map();
   let finish = "stop";
 
-  for await (const { data } of readSseEvents(streamBody)) {
+  for await (const { data } of readSseEvents(streamBody, watchdog)) {
     if (data === "" || data === "[DONE]") continue;
     let parsed;
     try { parsed = JSON.parse(data); } catch { continue; }
     const choice = parsed.choices?.[0];
     if (choice?.finish_reason) finish = choice.finish_reason;
     const delta = choice?.delta ?? {};
+
+    if (typeof delta.reasoning_content === "string" && delta.reasoning_content !== "") {
+      if (reasoningIndex < 0) {
+        reasoningIndex = blockIndex++;
+        yield { type: "block-start", index: reasoningIndex, blockType: "reasoning" };
+      }
+      reasoningText += delta.reasoning_content;
+      yield { type: "reasoning-delta", index: reasoningIndex, text: delta.reasoning_content };
+    }
 
     if (typeof delta.content === "string" && delta.content !== "") {
       if (textIndex < 0) {
@@ -421,16 +567,34 @@ async function* streamOpenAiChat(connection, options) {
     }
 
     if (parsed.usage) {
+      const promptTokens = Number(parsed.usage.prompt_tokens ?? 0);
+      const cacheRead = Number(
+        parsed.usage.prompt_tokens_details?.cached_tokens
+          ?? parsed.usage.prompt_cache_hit_tokens
+          ?? 0,
+      );
+      const outputTokens = Number(parsed.usage.completion_tokens ?? 0);
+      const reasoningTokens = parsed.usage.completion_tokens_details?.reasoning_tokens;
+      const totalTokens = parsed.usage.total_tokens !== undefined
+        ? Number(parsed.usage.total_tokens)
+        : promptTokens + outputTokens;
       yield {
         type: "usage",
         usage: {
-          inputTokens: Number(parsed.usage.prompt_tokens ?? 0),
-          outputTokens: Number(parsed.usage.completion_tokens ?? 0),
+          // dsh-llm TokenUsage 契约：inputTokens 仅为未命中缓存部分，与 cacheReadTokens 互斥。
+          inputTokens: Math.max(0, promptTokens - cacheRead),
+          outputTokens,
+          totalTokens,
+          ...(cacheRead > 0 ? { cacheReadTokens: cacheRead } : {}),
+          ...(reasoningTokens !== undefined ? { reasoningTokens: Number(reasoningTokens) } : {}),
         },
       };
     }
   }
 
+  if (reasoningIndex >= 0) {
+    yield { type: "block-end", index: reasoningIndex, block: { type: "reasoning", text: reasoningText } };
+  }
   if (textIndex >= 0) {
     yield { type: "block-end", index: textIndex, block: { type: "text", text } };
   }
@@ -463,7 +627,7 @@ async function* streamOpenAiResponses(connection, options) {
   const tools = toOpenAiResponsesTools(options.tools);
   if (tools.length > 0) body.tools = tools;
 
-  const streamBody = await fetchStream(
+  const { streamBody, watchdog } = await fetchStream(
     url,
     {
       "content-type": "application/json",
@@ -480,7 +644,7 @@ async function* streamOpenAiResponses(connection, options) {
   const callOrder = [];
   let finishKind = "stop";
 
-  for await (const { event, data } of readSseEvents(streamBody)) {
+  for await (const { event, data } of readSseEvents(streamBody, watchdog)) {
     if (data === "" || data === "[DONE]") continue;
     let parsed;
     try { parsed = JSON.parse(data); } catch { continue; }
@@ -536,11 +700,21 @@ async function* streamOpenAiResponses(connection, options) {
     if (type === "response.completed" || type === "response.incomplete") {
       const resp = parsed.response ?? {};
       if (resp.usage) {
+        const rawInput = Number(resp.usage.input_tokens ?? 0);
+        const cacheRead = Number(resp.usage.input_tokens_details?.cached_tokens ?? 0);
+        const outputTokens = Number(resp.usage.output_tokens ?? 0);
+        const reasoningTokens = resp.usage.output_tokens_details?.reasoning_tokens;
+        const totalTokens = resp.usage.total_tokens !== undefined
+          ? Number(resp.usage.total_tokens)
+          : rawInput + outputTokens;
         yield {
           type: "usage",
           usage: {
-            inputTokens: Number(resp.usage.input_tokens ?? 0),
-            outputTokens: Number(resp.usage.output_tokens ?? 0),
+            inputTokens: Math.max(0, rawInput - cacheRead),
+            outputTokens,
+            totalTokens,
+            ...(cacheRead > 0 ? { cacheReadTokens: cacheRead } : {}),
+            ...(reasoningTokens !== undefined ? { reasoningTokens: Number(reasoningTokens) } : {}),
           },
         };
       }
@@ -587,7 +761,7 @@ async function* streamAnthropicMessages(connection, options) {
   const tools = toAnthropicTools(options.tools);
   if (tools.length > 0) body.tools = tools;
 
-  const streamBody = await fetchStream(
+  const { streamBody, watchdog } = await fetchStream(
     url,
     {
       "content-type": "application/json",
@@ -601,20 +775,23 @@ async function* streamAnthropicMessages(connection, options) {
   let blockIndex = 0;
   const blocks = new Map(); // anthropic content_block index → state
   let inputTokens = 0;
+  let cacheReadTokens = 0;
+  let cacheWriteTokens = 0;
   let outputTokens = 0;
   let stopReason = "end_turn";
   let hasToolCalls = false;
 
-  for await (const { event, data } of readSseEvents(streamBody)) {
+  for await (const { event, data } of readSseEvents(streamBody, watchdog)) {
     if (data === "" || data === "[DONE]") continue;
     let parsed;
     try { parsed = JSON.parse(data); } catch { continue; }
     const type = parsed.type || event || "";
 
     if (type === "message_start") {
-      if (parsed.message?.usage?.input_tokens !== undefined) {
-        inputTokens = Number(parsed.message.usage.input_tokens);
-      }
+      const u = parsed.message?.usage;
+      if (u?.input_tokens !== undefined) inputTokens = Number(u.input_tokens);
+      if (u?.cache_read_input_tokens !== undefined) cacheReadTokens = Number(u.cache_read_input_tokens);
+      if (u?.cache_creation_input_tokens !== undefined) cacheWriteTokens = Number(u.cache_creation_input_tokens);
       continue;
     }
 
@@ -663,7 +840,11 @@ async function* streamAnthropicMessages(connection, options) {
 
     if (type === "message_delta") {
       if (parsed.delta?.stop_reason) stopReason = parsed.delta.stop_reason;
-      if (parsed.usage?.output_tokens !== undefined) outputTokens = Number(parsed.usage.output_tokens);
+      const u = parsed.usage;
+      if (u?.output_tokens !== undefined) outputTokens = Number(u.output_tokens);
+      if (u?.input_tokens !== undefined) inputTokens = Number(u.input_tokens);
+      if (u?.cache_read_input_tokens !== undefined) cacheReadTokens = Number(u.cache_read_input_tokens);
+      if (u?.cache_creation_input_tokens !== undefined) cacheWriteTokens = Number(u.cache_creation_input_tokens);
       continue;
     }
 
@@ -673,8 +854,17 @@ async function* streamAnthropicMessages(connection, options) {
     }
   }
 
-  if (inputTokens > 0 || outputTokens > 0) {
-    yield { type: "usage", usage: { inputTokens, outputTokens } };
+  if (inputTokens > 0 || outputTokens > 0 || cacheReadTokens > 0 || cacheWriteTokens > 0) {
+    yield {
+      type: "usage",
+      usage: {
+        inputTokens,
+        outputTokens,
+        totalTokens: inputTokens + cacheReadTokens + cacheWriteTokens + outputTokens,
+        ...(cacheReadTokens > 0 ? { cacheReadTokens } : {}),
+        ...(cacheWriteTokens > 0 ? { cacheWriteTokens } : {}),
+      },
+    };
   }
   for (const entry of blocks.values()) {
     if (entry.kind === "text") {

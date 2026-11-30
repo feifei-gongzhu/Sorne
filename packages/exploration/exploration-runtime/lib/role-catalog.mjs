@@ -35,7 +35,7 @@ export const ROLE_TOOLS = Object.freeze({
     "read_asset_tree", "set_goals", "set_constraints", "read_steering", "read_record", "read_search",
   ]),
   worker: Object.freeze([
-    "read_record", "register_tool_call", "http_request", "store_evidence",
+    "read_record", "register_tool_call", "http_request", "http_batch_probe", "store_evidence",
     "complete_tool_call", "resolve_tool_call", "submit_findings",
     "propose_endpoint_template", "report_progress", "save_extraction_batch",
     "extract_from_evidence", "save_check_record", "read_open", "read_children",
@@ -47,8 +47,8 @@ export const ROLE_TOOLS = Object.freeze({
     "read_record", "read_children", "read_search", "read_asset_tree", "submit_report",
   ]),
   verifier: Object.freeze([
-    "read_record", "read_children", "read_search", "read_evidence_slice",
-    "http_request", "list_credentials", "submit_verification_result",
+    "read_record", "read_children", "read_search", "read_evidence_slice", "read_blob",
+    "http_request", "http_batch_probe", "list_credentials", "mark_credential_status", "submit_verification_result",
   ]),
 });
 

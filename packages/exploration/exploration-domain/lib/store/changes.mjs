@@ -54,6 +54,7 @@ export const CONSUMER_ROLES = Object.freeze([
   "main",
   "worker",
   "reporter",
+  "verifier",
   "runtime",
   "projection",
 ]);

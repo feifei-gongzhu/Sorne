@@ -14,6 +14,7 @@
  *   - 启动即跑一轮维护，不因 provider 未配置而提前退出（§12.5 第 6–8 步）。
  */
 import { getStore } from "@deepseek-ai/exploration-domain/lib/store/record-service.mjs";
+import { addIntent } from "@deepseek-ai/exploration-domain/lib/store/steering.mjs";
 import { createProjectLoops } from "./project-loops.mjs";
 import { projectFeed } from "@deepseek-ai/exploration-domain/lib/store/feed.mjs";
 import {
@@ -98,14 +99,14 @@ export function createScheduler({ service, ownerId, tickMs = DEFAULT_TICK_MS, le
 
   async function activeProjects(store) {
     return store.runSerial((db) => db
-      .prepare("SELECT id, status FROM projects WHERE status IN ('active','waiting_for_change') ORDER BY id")
+      .prepare("SELECT id, status, execution_mode, auto_expand FROM projects WHERE status IN ('active','waiting_for_change') ORDER BY id")
       .all());
   }
 
   async function pendingUserMessages(store, projectId, limit = 50) {
     return store.runSerial((db) => db
       .prepare(
-        `SELECT id FROM messages
+        `SELECT id, content, created_by FROM messages
           WHERE project_id = ? AND direction = 'user' AND status = 'received'
           ORDER BY created_seq LIMIT ?`,
       )
@@ -204,181 +205,61 @@ export function createScheduler({ service, ownerId, tickMs = DEFAULT_TICK_MS, le
       messages.length = 0;
       messages.push(...onlyFresh);
       let enqueued = 0;
-      for (const message of messages) {
-        // ARTEX 语义：用户消息进入后由规划者读取并据此规划（main 是对话式，
-        // 不参与自动调度；人机接口只在聊天时唤起）。
-        const { created } = await enqueueWorkItem(pctx, {
+      const wakeRoles = new Set();
+      const enqueueAndWake = async (role, sourceKind, sourceRef) => {
+        const res = await enqueueWorkItem(pctx, {
           projectId: project.id,
-          role: "planner",
-          sourceKind: "user_message",
-          sourceRef: message.id,
+          role,
+          sourceKind,
+          sourceRef,
         });
-        if (created) enqueued += 1;
+        if (res.created) {
+          enqueued += 1;
+          wakeRoles.add(role);
+        }
+        return res;
+      };
+
+      const isDirectMode = project.execution_mode === "direct" && project.auto_expand === 0;
+      for (const message of messages) {
+        if (isDirectMode) {
+          // 直通模式：后续每条用户指令同样跳过 planner，直接生成高优意图由本轮立刻派发给 worker。
+          const question = String(message.content ?? "").trim();
+          if (question !== "") {
+            await addIntent(pctx, {
+              projectId: project.id,
+              question,
+              successCriteria: "完成单点验证并给出真实抓包/观察证据",
+              priority: 10,
+              actor: message.created_by || "user",
+            });
+            enqueued += 1;
+            wakeRoles.add("worker");
+          }
+          await store.runSerial((db) => {
+            db.prepare("UPDATE messages SET status = 'handled' WHERE project_id = ? AND id = ? AND status = 'received'")
+              .run(project.id, message.id);
+          });
+        } else {
+          // ARTEX 语义：用户消息进入后由规划者读取并据此规划（main 是对话式，
+          // 不参与自动调度；人机接口只在聊天时唤起）。
+          await enqueueAndWake("planner", "user_message", message.id);
+        }
       }
 
       // 角色队列入队（持久事实 → 待办）：
-      //   plan_runs.pending → planner；attempts.leased → worker；
-      //   漏洞报告请求 → reporter（report_finding 触发；无独立复核环节）。
+      //   plan_runs.pending → planner；intents → dispatchAttempt → attempts.leased → worker；
+      //   verifier 复验通过（review='clear'）→ reporter。
       const planRuns = await store.runSerial((db) => db
         .prepare("SELECT id FROM plan_runs WHERE project_id = ? AND status IN ('pending','in_flight') ORDER BY created_at LIMIT 20")
         .all(project.id));
       for (const row of planRuns) {
         if (await recentlyRan(store, project.id, `plan_run:${row.id}`)) continue;
-        const { created } = await enqueueWorkItem(pctx, {
-          projectId: project.id, role: "planner", sourceKind: "plan_run", sourceRef: row.id,
-        });
-        if (created) enqueued += 1;
-      }
-      // worker 待办：常驻协程（loops 模式）只认领待办、不会自己去扫 attempts 表，
-      // 因此入队必须照旧由 tick 完成——否则新派发的 attempt 永远没有待办可认领，
-      // 项目会停在「16 个 leased attempt、worker 零运行」的静默状态。
-      // 防空转靠两道闸：①已有活跃 worker 运行的 attempt 不再入队；
-      // ②近期已经跑过的 attempt 走运行窗口（与 tick 模式一致），避免同一 attempt
-      // 在短时间被连续拉起（此前实测 1 分钟 782 个 0.13 秒的空转运行）。
-      const attempts = await store.runSerial((db) => db
-        .prepare("SELECT id FROM attempts WHERE project_id = ? AND status = 'leased' ORDER BY created_at LIMIT 20")
-        .all(project.id));
-      if (attempts.length > 0) {
-        const activeRefs = new Set(await store.runSerial((db) => db
-          .prepare("SELECT work_ref FROM agent_runs WHERE project_id = ? AND role = 'worker' AND status = 'running'")
-          .all(project.id).map((row) => row.work_ref).filter(Boolean)));
-        for (const row of attempts) {
-          const workRef = `attempt:${row.id}`;
-          if (activeRefs.has(workRef)) continue;
-          if (await recentlyRan(store, project.id, workRef)) continue;
-          const { created } = await enqueueWorkItem(pctx, {
-            projectId: project.id, role: "worker", sourceKind: "attempt", sourceRef: row.id,
-          });
-          if (created) enqueued += 1;
-        }
-      }
-      // 汇报是独立于意图修订的协调输入。按汇报编号入队，避免同一意图刚被协调过时
-      // intent:<id> 的近期运行窗口吞掉新的执行结果。
-      const workerReports = await store.runSerial((db) => db
-        .prepare(`SELECT id FROM worker_reports
-                   WHERE project_id = ? AND handling_status = 'pending'
-                   ORDER BY created_seq LIMIT 20`)
-        .all(project.id));
-      for (const row of workerReports) {
-        if (await recentlyRan(store, project.id, `worker_report:${row.id}`)) continue;
-        const { created } = await enqueueWorkItem(pctx, {
-          projectId: project.id, role: "planner", sourceKind: "worker_report", sourceRef: row.id,
-        });
-        if (created) enqueued += 1;
+        await enqueueAndWake("planner", "plan_run", row.id);
       }
 
-      // 一轮执行与汇报处理都静止后，用资产树寻找“从未被任何意图锚定”的新分支。
-      // 程序只产生规划待办；是否新开方向由 Planner 决定。
-      const cycle = await store.runSerial((db) => db.prepare(
-        `SELECT
-           (SELECT COUNT(*) FROM attempts
-             WHERE project_id = ? AND status IN ('leased','running')) AS active_attempts,
-           (SELECT COUNT(*) FROM intents
-             WHERE project_id = ? AND status IN ('proposed','queued','running')) AS open_intents,
-           (SELECT COUNT(*) FROM worker_reports
-             WHERE project_id = ? AND handling_status = 'pending') AS pending_reports,
-           (SELECT COUNT(*) FROM plan_runs
-             WHERE project_id = ? AND status IN ('pending','in_flight')) AS active_plans`,
-      ).get(project.id, project.id, project.id, project.id));
-      if (cycle.active_attempts === 0 && cycle.open_intents === 0
-          && cycle.pending_reports === 0 && cycle.active_plans === 0) {
-        const coverageGaps = await store.runSerial((db) => db.prepare(
-          `WITH RECURSIVE descendants(root_id, id, activity_seq) AS (
-             SELECT id, id, created_seq FROM assets
-              WHERE project_id = ? AND merged_into IS NULL
-             UNION ALL
-             SELECT d.root_id, child.id, child.created_seq
-               FROM descendants d JOIN assets child ON child.parent_asset_id = d.id
-              WHERE child.project_id = ? AND child.merged_into IS NULL
-           ), branch_activity AS (
-             SELECT root_id, MAX(activity_seq) AS latest_seq FROM descendants GROUP BY root_id
-           )
-           SELECT a.id FROM assets a JOIN branch_activity activity ON activity.root_id = a.id
-            WHERE a.project_id = ?
-              AND (
-                (a.parent_asset_id IS NOT NULL
-                  AND a.asset_type IN ('product','version','entry','component','technology'))
-                OR
-                (a.parent_asset_id IS NULL AND a.asset_type IN ('host','service')
-                  AND NOT EXISTS (SELECT 1 FROM assets child
-                    WHERE child.project_id = a.project_id AND child.parent_asset_id = a.id
-                      AND child.merged_into IS NULL))
-              )
-              AND a.scope_status != 'denied'
-              AND a.merged_into IS NULL
-              AND NOT EXISTS (
-                SELECT 1 FROM intents i, json_each(i.target_asset_ids) target
-                 WHERE i.project_id = a.project_id AND target.value = a.id
-              )
-              AND NOT EXISTS (
-                SELECT 1 FROM relations history
-                 WHERE history.project_id = a.project_id AND history.relation_type = 'targets'
-                   AND history.to_id = a.id
-                   AND history.from_id IN (SELECT id FROM intents WHERE project_id = a.project_id)
-              )
-              AND NOT EXISTS (
-                SELECT 1 FROM branch_shelving s
-                 WHERE s.project_id = a.project_id AND s.branch_id = a.id
-                   AND s.branch_kind = 'asset' AND s.status = 'shelved'
-                   AND s.created_seq >= activity.latest_seq
-              )
-            ORDER BY a.created_seq LIMIT 20`,
-        ).all(project.id, project.id, project.id));
-        for (const row of coverageGaps) {
-          if (await coverageGapHandledRecently(store, project.id, row.id)) continue;
-          if (await recentlyRan(store, project.id, `coverage_gap:${row.id}`)) continue;
-          const { created } = await enqueueWorkItem(pctx, {
-            projectId: project.id, role: "planner", sourceKind: "coverage_gap", sourceRef: row.id,
-          });
-          if (created) enqueued += 1;
-        }
-      }
-      // 规划心跳：项目长时间没有产生任何新运行、且当前没有活跃执行时，
-      // 主动创建一轮规划（plan_run），让 Planner 重新审视是否需要新方向。
-      // 与「覆盖缺口」互补：覆盖缺口找的是未锚定资产，心跳兜底的是
-      // 「队列彻底静止但探索可能并未完成」的情况。
-      try {
-        const now = Date.now();
-        const lastBeat = lastPlannerBeat.get(project.id) ?? 0;
-        if (now - lastBeat >= plannerHeartbeatMs) {
-          const idle = await store.runSerial((db) => db.prepare(
-            `SELECT
-               (SELECT COUNT(*) FROM attempts WHERE project_id = ? AND status IN ('leased','running')) AS active_attempts,
-               (SELECT COUNT(*) FROM runtime_work_items WHERE project_id = ? AND status IN ('pending','claimed')) AS open_items,
-               (SELECT COUNT(*) FROM plan_runs WHERE project_id = ? AND status IN ('pending','in_flight')) AS active_plans,
-               (SELECT COUNT(*) FROM agent_runs WHERE project_id = ? AND status = 'running') AS running_runs`,
-          ).get(project.id, project.id, project.id, project.id));
-          // 项目最近一次运行/规划的时间：心跳只在「确实静默了 plannerHeartbeatMs」时触发，
-          // 避免刚跑完一轮就立刻再唤醒（测试与真实场景都会误判）。
-          const lastActivity = await store.runSerial((db) => db.prepare(
-            `SELECT MAX(COALESCE(started_at, created_at)) AS at FROM agent_runs WHERE project_id = ?`,
-          ).get(project.id));
-          const lastAt = lastActivity?.at ? Date.parse(lastActivity.at) : 0;
-          const quiet = Number.isFinite(lastAt) && lastAt > 0 && now - lastAt >= plannerHeartbeatMs;
-          if (quiet && idle.active_attempts === 0 && idle.open_items === 0
-              && idle.active_plans === 0 && idle.running_runs === 0) {
-            lastPlannerBeat.set(project.id, now);
-            const created = await service.domain.createPlanRequest
-              ? null : null;
-            void created;
-            const { created: enqueuedPlan } = await enqueueWorkItem(pctx, {
-              projectId: project.id, role: "planner", sourceKind: "heartbeat", sourceRef: `beat:${now}`,
-            });
-            if (enqueuedPlan) enqueued += 1;
-            log.info?.(`exploration-scheduler: 规划心跳唤醒项目 ${project.id}`);
-          }
-        }
-      } catch (error) {
-        log.warn?.(`exploration-scheduler: 规划心跳失败：${error?.message ?? String(error)}`);
-      }
-
-      // 派发选序：priority 高者先，同优先级按创建顺序（FIFO）。
-      //
-      // 原来只按 created_seq 取最老 20 个，导致队首被少数几条「仅收尾、零发包」
-      // 的复述型意图长期占满（实测 0001–0005 各被派发 36–39 次），
-      // 排在 67 位之后的新意图（如 Yii2/通达OA 的情报普查）永远轮不到。
-      // 同时按 attempts 计数排除已被反复派发的意图：retry 预算之外再设一道
-      // 硬上限，任何意图都不会无限吃掉派发名额。
+      // 先将可执行的 proposed/queued 意图派发为 leased attempt，再紧接着入队给 worker：
+      // 修复此前先扫 leased、后 dispatchAttempt 导致新意图白等一轮 tick（5 秒）的逆序气泡。
       const intents = await store.runSerial((db) => db
         .prepare(`SELECT i.id, i.priority,
                          (SELECT COUNT(*) FROM attempts a
@@ -391,11 +272,7 @@ export function createScheduler({ service, ownerId, tickMs = DEFAULT_TICK_MS, le
                    ORDER BY i.priority DESC, i.created_seq
                    LIMIT 20`)
         .all(project.id));
-      // ARTEX 语义：规划者产出意图后，系统自动派发执行（不需要额外的协调角色）。
-      // proposed/queued 且没有活跃 attempt 的意图 → 直接创建 attempt（受并发上限约束）。
       for (const row of intents) {
-        // 硬上限：单条意图累计派发次数封顶（默认 8），避免「仅收尾/复述」这类
-        // 已经做完却仍停在 proposed 的意图无限重派、把队首名额吃光。
         if (Number(row.dispatched ?? 0) >= MAX_DISPATCH_PER_INTENT) continue;
         try {
           const dispatched = await service.domain.dispatchAttempt({
@@ -406,26 +283,155 @@ export function createScheduler({ service, ownerId, tickMs = DEFAULT_TICK_MS, le
           });
           if (dispatched?.attempt) enqueued += 1;
         } catch (error) {
-          // RESOURCE_LIMIT / 前提未满足：留到下个 tick 重试，不阻塞其它意图。
           if (error?.code !== "RESOURCE_LIMIT") {
-            try { log.warn?.(`exploration-scheduler: 自动派发 ${row.id} 失败：${error?.code ?? error?.message}`) } catch { /* 忽略 */ }
+            try { log.warn?.(`exploration-scheduler: 自动派发 ${row.id} 失败：${error?.code ?? error?.message}`); } catch { /* 忽略 */ }
           }
         }
       }
-      // 报告撰写队列：已确认漏洞若尚无报告版本，派给 reporter。
+
+      // worker 待办：常驻协程（loops 模式）只认领待办、不会自己去扫 attempts 表，
+      // 因此入队必须照旧由 tick 完成。
+      const attempts = await store.runSerial((db) => db
+        .prepare("SELECT id FROM attempts WHERE project_id = ? AND status = 'leased' ORDER BY created_at LIMIT 20")
+        .all(project.id));
+      if (attempts.length > 0) {
+        const activeRefs = new Set(await store.runSerial((db) => db
+          .prepare("SELECT work_ref FROM agent_runs WHERE project_id = ? AND role = 'worker' AND status = 'running'")
+          .all(project.id).map((row) => row.work_ref).filter(Boolean)));
+        for (const row of attempts) {
+          const workRef = `attempt:${row.id}`;
+          if (activeRefs.has(workRef)) continue;
+          if (await recentlyRan(store, project.id, workRef)) continue;
+          await enqueueAndWake("worker", "attempt", row.id);
+        }
+      }
+      // 汇报是独立于意图修订的协调输入。按汇报编号入队，避免同一意图刚被协调过时
+      // intent:<id> 的近期运行窗口吞掉新的执行结果。
+      const workerReports = await store.runSerial((db) => db
+        .prepare(`SELECT r.id, r.kind, i.status AS intent_status
+                    FROM worker_reports r
+                    LEFT JOIN intents i ON i.project_id = r.project_id AND i.id = r.intent_id
+                   WHERE r.project_id = ? AND r.handling_status = 'pending'
+                   ORDER BY r.created_seq LIMIT 20`)
+        .all(project.id));
+      for (const row of workerReports) {
+        if (isDirectMode && (row.kind === "completion" || row.intent_status === "resolved")) {
+          // 直通单点模式：意图已完成收口时直接归档汇报，避免额外冷启动一轮 planner。
+          await store.runSerial((db) => {
+            db.prepare(
+              `UPDATE worker_reports SET handling_status = 'handled'
+                WHERE project_id = ? AND id = ? AND handling_status = 'pending'`,
+            ).run(project.id, row.id);
+          });
+          continue;
+        }
+        if (await recentlyRan(store, project.id, `worker_report:${row.id}`)) continue;
+        await enqueueAndWake("planner", "worker_report", row.id);
+      }
+
+      // 仅当项目允许自动外扩（auto_expand !== 0）时，才巡检未锚定分支与触发规划心跳；
+      // direct 单点直通任务关闭自动外扩，跑完即干净收口。
+      if (project.auto_expand !== 0) {
+        const cycle = await store.runSerial((db) => db.prepare(
+          `SELECT
+             (SELECT COUNT(*) FROM attempts
+               WHERE project_id = ? AND status IN ('leased','running')) AS active_attempts,
+             (SELECT COUNT(*) FROM intents
+               WHERE project_id = ? AND status IN ('proposed','queued','running')) AS open_intents,
+             (SELECT COUNT(*) FROM worker_reports
+               WHERE project_id = ? AND handling_status = 'pending') AS pending_reports,
+             (SELECT COUNT(*) FROM plan_runs
+               WHERE project_id = ? AND status IN ('pending','in_flight')) AS active_plans`,
+        ).get(project.id, project.id, project.id, project.id));
+        if (cycle.active_attempts === 0 && cycle.open_intents === 0
+            && cycle.pending_reports === 0 && cycle.active_plans === 0) {
+          const coverageGaps = await store.runSerial((db) => db.prepare(
+            `WITH RECURSIVE descendants(root_id, id, activity_seq) AS (
+               SELECT id, id, created_seq FROM assets
+                WHERE project_id = ? AND merged_into IS NULL
+               UNION ALL
+               SELECT d.root_id, child.id, child.created_seq
+                 FROM descendants d JOIN assets child ON child.parent_asset_id = d.id
+                WHERE child.project_id = ? AND child.merged_into IS NULL
+             ), branch_activity AS (
+               SELECT root_id, MAX(activity_seq) AS latest_seq FROM descendants GROUP BY root_id
+             )
+             SELECT a.id FROM assets a JOIN branch_activity activity ON activity.root_id = a.id
+              WHERE a.project_id = ?
+                AND (
+                  (a.parent_asset_id IS NOT NULL
+                    AND a.asset_type IN ('product','version','entry','component','technology'))
+                  OR
+                  (a.parent_asset_id IS NULL AND a.asset_type IN ('host','service')
+                    AND NOT EXISTS (SELECT 1 FROM assets child
+                      WHERE child.project_id = a.project_id AND child.parent_asset_id = a.id
+                        AND child.merged_into IS NULL))
+                )
+                AND a.scope_status != 'denied'
+                AND a.merged_into IS NULL
+                AND NOT EXISTS (
+                  SELECT 1 FROM intent_target_assets ita
+                   WHERE ita.project_id = a.project_id AND ita.asset_id = a.id
+                )
+                AND NOT EXISTS (
+                  SELECT 1 FROM relations history
+                   WHERE history.project_id = a.project_id AND history.relation_type = 'targets'
+                     AND history.to_id = a.id
+                     AND history.from_id IN (SELECT id FROM intents WHERE project_id = a.project_id)
+                )
+                AND NOT EXISTS (
+                  SELECT 1 FROM branch_shelving s
+                   WHERE s.project_id = a.project_id AND s.branch_id = a.id
+                     AND s.branch_kind = 'asset' AND s.status = 'shelved'
+                     AND s.created_seq >= activity.latest_seq
+                )
+              ORDER BY a.created_seq LIMIT 20`,
+          ).all(project.id, project.id, project.id));
+          for (const row of coverageGaps) {
+            if (await coverageGapHandledRecently(store, project.id, row.id)) continue;
+            if (await recentlyRan(store, project.id, `coverage_gap:${row.id}`)) continue;
+            await enqueueAndWake("planner", "coverage_gap", row.id);
+          }
+        }
+        try {
+          const now = Date.now();
+          const lastBeat = lastPlannerBeat.get(project.id) ?? 0;
+          if (now - lastBeat >= plannerHeartbeatMs) {
+            const idle = await store.runSerial((db) => db.prepare(
+              `SELECT
+                 (SELECT COUNT(*) FROM attempts WHERE project_id = ? AND status IN ('leased','running')) AS active_attempts,
+                 (SELECT COUNT(*) FROM runtime_work_items WHERE project_id = ? AND status IN ('pending','claimed')) AS open_items,
+                 (SELECT COUNT(*) FROM plan_runs WHERE project_id = ? AND status IN ('pending','in_flight')) AS active_plans,
+                 (SELECT COUNT(*) FROM agent_runs WHERE project_id = ? AND status = 'running') AS running_runs`,
+            ).get(project.id, project.id, project.id, project.id));
+            const lastActivity = await store.runSerial((db) => db.prepare(
+              `SELECT MAX(COALESCE(started_at, created_at)) AS at FROM agent_runs WHERE project_id = ?`,
+            ).get(project.id));
+            const lastAt = lastActivity?.at ? Date.parse(lastActivity.at) : 0;
+            const quiet = Number.isFinite(lastAt) && lastAt > 0 && now - lastAt >= plannerHeartbeatMs;
+            if (quiet && idle.active_attempts === 0 && idle.open_items === 0
+                && idle.active_plans === 0 && idle.running_runs === 0) {
+              lastPlannerBeat.set(project.id, now);
+              await enqueueAndWake("planner", "heartbeat", `beat:${now}`);
+              log.info?.(`exploration-scheduler: 规划心跳唤醒项目 ${project.id}`);
+            }
+          }
+        } catch (error) {
+          log.warn?.(`exploration-scheduler: 规划心跳失败：${error?.message ?? String(error)}`);
+        }
+      }
+
+      // 报告撰写队列：已确认且独立复验通过（review='clear'）的漏洞若尚无报告版本，派给 reporter。
       const reportRows = await store.runSerial((db) => db
         .prepare(`SELECT v.id FROM vulnerabilities v
-                   WHERE v.project_id = ? AND v.status = 'confirmed'
+                   WHERE v.project_id = ? AND v.status = 'confirmed' AND v.review = 'clear'
                      AND NOT EXISTS (SELECT 1 FROM report_revisions r
                                       WHERE r.project_id = v.project_id AND r.report_kind = 'vulnerability'
                                         AND r.subject_id = v.id)
                    ORDER BY v.created_seq LIMIT 20`)
         .all(project.id));
       for (const row of reportRows) {
-        const { created } = await enqueueWorkItem(pctx, {
-          projectId: project.id, role: "reporter", sourceKind: "report_request", sourceRef: row.id,
-        });
-        if (created) enqueued += 1;
+        await enqueueAndWake("reporter", "report_request", row.id);
       }
 
       // 独立 PoC 复验队列：已确认且处于待复核（review='pending'）的漏洞自动创建
@@ -460,10 +466,7 @@ export function createScheduler({ service, ownerId, tickMs = DEFAULT_TICK_MS, le
             },
           });
           if (req?.job?.id) {
-            const { created } = await enqueueWorkItem(pctx, {
-              projectId: project.id, role: "verifier", sourceKind: "verification_job", sourceRef: req.job.id,
-            });
-            if (created) enqueued += 1;
+            await enqueueAndWake("verifier", "verification_job", req.job.id);
           }
         } catch (error) {
           log.warn?.(`exploration-scheduler: 自动创建验证任务失败（${row.id}）：${error?.message ?? String(error)}`);
@@ -477,10 +480,7 @@ export function createScheduler({ service, ownerId, tickMs = DEFAULT_TICK_MS, le
         .all(project.id));
       for (const row of openVerifyJobs) {
         if (await recentlyRan(store, project.id, `verification_job:${row.id}`)) continue;
-        const { created } = await enqueueWorkItem(pctx, {
-          projectId: project.id, role: "verifier", sourceKind: "verification_job", sourceRef: row.id,
-        });
-        if (created) enqueued += 1;
+        await enqueueAndWake("verifier", "verification_job", row.id);
       }
 
       let swept = null;
@@ -526,6 +526,9 @@ export function createScheduler({ service, ownerId, tickMs = DEFAULT_TICK_MS, le
             log.info?.(`exploration-scheduler: 项目 ${project.id} 启动常驻协程（1 planner + ${slots} worker）`);
           }
           driven = { mode: "loops" };
+          if (wakeRoles.size > 0) {
+            service.notifyWake?.(project.id, [...wakeRoles]);
+          }
         } else {
           const heartbeat = startOwnerHeartbeat(pctx, project.id, ownerId, leaseTtlMs);
           try {
@@ -541,6 +544,9 @@ export function createScheduler({ service, ownerId, tickMs = DEFAULT_TICK_MS, le
       // 把本轮业务事件投影到主群（否则界面只有用户消息，看不到决定/运行/观察）。
       let projected = 0;
       try { projected = (await projectFeed(pctx, { projectId: project.id, limit: 2000 })).projected; } catch { /* 投影失败下轮重试 */ }
+      if (projected > 0 || enqueued > 0) {
+        service.emitProjectPulse?.(project.id, projected > 0 ? "feed" : "enqueued");
+      }
 
       report.push({
         projectId: project.id,
@@ -571,7 +577,10 @@ export function createScheduler({ service, ownerId, tickMs = DEFAULT_TICK_MS, le
    * 请求尽快调度一轮。合并短时间内的多次调用。
    * 未 start() 时是空操作（测试与一次性 tick 场景不受影响）。
    */
-  function kick(reason = "write") {
+  function kick(reason = "write", { projectId = null, roles = null } = {}) {
+    if (projectId) {
+      try { service.notifyWake?.(projectId, roles); } catch { /* 唤醒失败不影响 debounce tick */ }
+    }
     if (stopped || runTickFn === null) return;
     pendingKick = reason;
     if (kickTimer !== null) return;

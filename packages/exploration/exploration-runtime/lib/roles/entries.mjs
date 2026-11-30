@@ -12,7 +12,7 @@
  * 但 tools 数组缺成员——提示/目录一致性修复）；② read_blob 以 orchestrator 变体
  * 供 orchestrator/verifier 共用（Sorne 两处实现差异仅为返回形态，语义一致）。
  */
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 
 import { submit, getStore } from "@deepseek-ai/exploration-domain/lib/store/record-service.mjs";
 import { readChangeLog } from "@deepseek-ai/exploration-domain/lib/store/changes.mjs";
@@ -309,12 +309,14 @@ const READ_FAMILY = [
       properties: {
         root_id: { type: "string", description: "从某个资产节点开始读（省略则读全部根）" },
         max_nodes: { type: "integer", description: "节点上限（默认 200，超大项目分分支读）" },
+        include_counts: { type: "boolean", description: "是否附带跨表关系/证据统计计数（默认 false，跳过关系表扫描以提速）" },
       },
     },
     async execute(args, { service, binding }) {
       const tree = await readAssetTree(service.pctx, {
         projectId: binding.session.project_id,
         rootId: typeof args?.root_id === "string" && args.root_id ? args.root_id : null,
+        includeCounts: args?.include_counts === true,
         maxNodes: Math.min(500, Math.max(1, Number(args?.max_nodes) || 200)),
       });
       // 模型侧只留导航所需字段：编号/类型/键/路径/分组/计数/子节点。
@@ -382,7 +384,7 @@ const EVENT_AND_BLOB = [
     // Sorne orchestrator.mjs:127-164 变体（M2 §2.6-2 冻结通道）；verifier 变体
     // （verifier.mjs:71-87）差异仅为返回形态，语义一致——共用本实现（见文件头注②）。
     name: "read_blob",
-    roles: ["main", "worker"],
+    roles: ["main", "worker", "verifier"],
     description:
       "按 sha256 读取本项目固定 Blob 的字节（消息附件等原始证据；§15.4 按需获取，不默认全量送入上下文）。",
     parameters: {
@@ -431,6 +433,159 @@ const EVENT_AND_BLOB = [
   },
 ];
 
+/* ── 受限 HTTP 采集共享执行器（http_request / http_batch_probe 共用） ── */
+
+async function executeSingleHttpRequest(args, {
+  service,
+  exec,
+  binding,
+  toolCallIdOverride = null,
+  defaultTimeoutMs = 15_000,
+  maxTimeoutMs = 60_000,
+  defaultPreviewBytes = 512,
+  maxPreviewBytes = 8_192,
+}) {
+  const projectId = binding.session.project_id;
+  const rawUrl = typeof args?.url === "string" ? args.url.trim() : "";
+  let parsed;
+  try { parsed = new URL(rawUrl); } catch { parsed = null; }
+  if (!parsed || (parsed.protocol !== "http:" && parsed.protocol !== "https:")) {
+    return { code: "BAD_REQUEST", message: "url 必须是 http/https 完整地址" };
+  }
+  const method = String(args?.method ?? "GET").toUpperCase();
+  if (!["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"].includes(method)) {
+    return { code: "BAD_REQUEST", message: `不支持的 HTTP 方法：${method}` };
+  }
+  const headers = {};
+  let usedCredentialId = null;
+  const injectedHeaderKeys = new Set();
+  if (typeof args?.credential_id === "string" && args.credential_id.trim() !== "") {
+    const resolved = await resolveCredentialHeaders(service.pctx, {
+      projectId,
+      credentialId: args.credential_id.trim(),
+      targetUrl: parsed.href,
+    });
+    for (const [k, v] of Object.entries(resolved.headers ?? {})) {
+      headers[k] = v;
+      injectedHeaderKeys.add(k.toLowerCase());
+    }
+    usedCredentialId = resolved.credential.id;
+  }
+  if (args?.headers && typeof args.headers === "object" && !Array.isArray(args.headers)) {
+    for (const [key, value] of Object.entries(args.headers)) {
+      if (typeof value === "string" && key.trim() !== "") headers[key] = value;
+    }
+  }
+  if (headers["user-agent"] === undefined && headers["User-Agent"] === undefined) {
+    headers["user-agent"] = "Sorne/0.2 (+authorized-test)";
+  }
+  const timeoutMs = Math.min(maxTimeoutMs, Math.max(1_000, Number(args?.timeout_ms) || defaultTimeoutMs));
+  const maxBytes = Math.min(1_048_576, Math.max(1_024, Number(args?.max_bytes) || 262_144));
+  // 预览是「上下文成本」而不是「证据」：默认只内联 512 字节，正文按 capture_id 分段读。
+  const rawPreview = args?.preview_bytes;
+  const previewBytes = rawPreview === undefined || rawPreview === null || rawPreview === ""
+    ? defaultPreviewBytes
+    : Number.isFinite(Number(rawPreview))
+      ? Math.min(maxPreviewBytes, Math.max(0, Math.trunc(Number(rawPreview))))
+      : defaultPreviewBytes;
+  const requestBody = method === "GET" || method === "HEAD" || args?.body === undefined || args?.body === null
+    ? undefined
+    : String(args.body);
+
+  const timeoutSignal = AbortSignal.timeout(timeoutMs);
+  const signal = exec?.signal ? AbortSignal.any([timeoutSignal, exec.signal]) : timeoutSignal;
+  let response;
+  try {
+    response = await fetch(parsed.href, {
+      method,
+      headers,
+      ...(requestBody === undefined ? {} : { body: requestBody }),
+      redirect: "manual",
+      signal,
+    });
+  } catch (error) {
+    const cause = error?.cause ? `${error.cause.code ?? ""}${error.cause.code ? ": " : ""}${error.cause.message ?? ""}` : "";
+    const wrapped = new Error(`HTTP 请求失败：${error?.message ?? String(error)}${cause ? `（${cause}）` : ""}`);
+    wrapped.code = "target_error";
+    throw wrapped;
+  }
+  const full = Buffer.from(await response.arrayBuffer());
+  const truncated = full.length > maxBytes;
+  const bytes = truncated ? full.subarray(0, maxBytes) : full;
+  const sha256 = createHash("sha256").update(bytes).digest("hex");
+  const blob = await storeBlob(service.pctx, {
+    projectId,
+    bytes,
+    representation: "raw_body",
+    sourceKind: "tool_gateway",
+    actor: binding.session.actor,
+  });
+  const responseHeaders = {};
+  for (const [key, value] of [...response.headers].slice(0, 60)) responseHeaders[key] = value;
+  const safeRequestHeaders = usedCredentialId
+    ? Object.fromEntries(Object.entries(headers).map(([k, v]) =>
+      /^(cookie|authorization|x-api-key|x-auth-token)$/i.test(k) || injectedHeaderKeys.has(k.toLowerCase())
+        ? [k, `[credential:${usedCredentialId}]`]
+        : [k, v],
+    ))
+    : headers;
+  const headersRecord = Buffer.from(JSON.stringify({
+    request: { method, url: parsed.href, headers: safeRequestHeaders, ...(usedCredentialId ? { credential_id: usedCredentialId } : {}) },
+    response: { status: response.status, status_text: response.statusText, headers: responseHeaders },
+  }), "utf8");
+  const headersBlob = await storeBlob(service.pctx, {
+    projectId,
+    bytes: headersRecord,
+    representation: "exchange_record",
+    sourceKind: "tool_gateway",
+    actor: binding.session.actor,
+  });
+  let captureId = null;
+  let captureError = null;
+  const toolCallId = toolCallIdOverride
+    ?? service.pendingOf?.(exec)?.toolCallId
+    ?? `tc-project-${binding.runId ?? "adhoc"}-${Date.now()}-${randomBytes(4).toString("hex")}`;
+  try {
+    const capture = await registerCapture(service.pctx, {
+      project_id: projectId,
+      tool_call_id: toolCallId,
+      attempt_id: binding.attemptId ?? null,
+      request_url_exact: parsed.href,
+      method,
+      observed_at: new Date().toISOString(),
+      response_body_blob: blob.blob_id ?? blob.id,
+      response_headers_ref: headersBlob.blob_id ?? headersBlob.id,
+      source_kind: "tool_gateway",
+    }, { actor: binding.session.actor, skipDiskRehash: true });
+    captureId = capture.capture_id;
+  } catch (error) {
+    captureError = String(error?.message ?? error).slice(0, 300);
+  }
+  const contentType = response.headers.get("content-type") ?? "";
+  const textLike = /text\/|json|xml|javascript|x-www-form-urlencoded/i.test(contentType);
+  const previewText = textLike && previewBytes > 0 ? bytes.toString("utf8").slice(0, previewBytes) : null;
+  return {
+    url: parsed.href,
+    method,
+    status: response.status,
+    status_text: response.statusText,
+    headers: responseHeaders,
+    bytes: bytes.length,
+    truncated,
+    sha256,
+    blob_id: blob.blob_id ?? blob.id ?? null,
+    response_headers_blob: headersBlob.blob_id ?? headersBlob.id ?? null,
+    capture_id: captureId,
+    capture_error: captureError,
+    body_preview: previewText,
+    body_preview_truncated: textLike && previewBytes < bytes.length,
+    body_read_hint: captureId
+      ? `全文用 read_evidence_slice(target_id="${captureId}", byte_offset=…, byte_length=…) 分段读取（共 ${bytes.length} 字节）；或 read_blob(sha256="${sha256.slice(0, 12)}…")`
+      : "capture 未登记，正文仅存于 blob；用 read_blob 按 sha256 读取",
+    redirect_location: response.headers.get("location"),
+  };
+}
+
 /* ── 提交面（各角色唯一落库通道） ── */
 
 const SUBMISSIONS = [
@@ -445,7 +600,7 @@ const SUBMISSIONS = [
       properties: {
         plan_revision: { type: "string", description: "计划版本标签，如 r2（1..64 位 [A-Za-z0-9._:-]）" },
         rationale: { type: "string", description: "本版计划的整体依据说明（入修订行）" },
-        plan_run_id: { type: "string", description: "规划请求编号（响应 request_planning 时携带；可选）" },
+        plan_run_id: { type: "string", description: "规划请求编号（仅当本次唤醒消息明确给出 PR-... 编号时原样传入；普通用户消息或开局规划必须省略，切勿自行编造）" },
         intents: {
           type: "array",
           description: "意图操作列表",
@@ -459,7 +614,7 @@ const SUBMISSIONS = [
               rationale: { type: "string" },
               success_criteria: { type: "string" },
               target_asset_ids: { type: "array", items: { type: "string" } },
-              basis_refs: { type: "array", items: { type: "string" } },
+              basis_refs: { type: "array", items: { type: "string" }, description: "已落库裸记录编号列表（如 REQ-... / MSG-... / O-... / A-... / SR-...；禁止附带 @rev 后缀）" },
               deliverables: {
                 type: "array",
                 description: "必要产物（建议 1 项；字符串或 {key,description}）。完成时 worker 必须为每项提供真实记录证明才可 resolved（§10.1）",
@@ -477,15 +632,35 @@ const SUBMISSIONS = [
     },
     async execute(args, { service, binding }) {
       const projectId = binding.session.project_id;
+      // 模型在非 plan_run 唤醒时容易自行编造如 "plan-prj0016-r1" 的 plan_run_id；
+      // 若传入值不是已存在的规划运行且不具真实 PR- 前缀，视为误填并省略以自动建新 run。
+      const rawPlanRunId = typeof args?.plan_run_id === "string" && args.plan_run_id.trim() ? args.plan_run_id.trim() : null;
+      let planRunId = rawPlanRunId;
+      if (rawPlanRunId && !/^PR-/.test(rawPlanRunId)) {
+        const store = await service.ready;
+        const exists = await store.runSerial((db) =>
+          db.prepare("SELECT 1 AS hit FROM plan_runs WHERE project_id = ? AND id = ?").get(projectId, rawPlanRunId),
+        );
+        if (!exists) planRunId = null;
+      }
+      // 剥离模型偶发从展示文本抄入的 `@revN` 版本后缀（如 SR-0021@rev1 → SR-0021），减少无谓重试回合。
+      const normalizedIntents = (Array.isArray(args.intents) ? args.intents : []).map((item) => {
+        if (!item || typeof item !== "object" || !Array.isArray(item.basis_refs)) return item;
+        return {
+          ...item,
+          basis_refs: item.basis_refs.map((ref) =>
+            typeof ref === "string" ? ref.trim().replace(/@rev\d+$/i, "") : ref,
+          ),
+        };
+      });
       // 幂等键（Sorne planner.mjs:217-225）：同 plan_run + 同内容 → 同 submission_id。
-      const planRunId = typeof args?.plan_run_id === "string" && args.plan_run_id.trim() ? args.plan_run_id.trim() : null;
       const submissionId = "PLAN-" + sha256Hex(
         stableJson({
           project_id: projectId,
           plan_run_id: planRunId,
           plan_revision: String(args.plan_revision || ""),
           rationale: typeof args.rationale === "string" ? args.rationale : null,
-          intents: Array.isArray(args.intents) ? args.intents : [],
+          intents: normalizedIntents,
         }),
       ).slice(0, 32);
       // input_boundary（§16.1 消费边界）：Sorne 取开场 planner_view 的 snapshot_commit_seq；
@@ -496,10 +671,12 @@ const SUBMISSIONS = [
         plan_revision: String(args.plan_revision || ""),
         ...(planRunId ? { plan_run_id: planRunId } : {}),
         ...(typeof args.rationale === "string" && args.rationale ? { rationale: args.rationale } : {}),
-        intents: Array.isArray(args.intents) ? args.intents : [],
+        intents: normalizedIntents,
         input_boundary: String(view.snapshot_commit_seq),
       };
-      return receivePlanRevision(service.pctx, { session: binding.session, envelope });
+      const res = await receivePlanRevision(service.pctx, { session: binding.session, envelope });
+      service.scheduler?.kick?.("submit_plan", { projectId, roles: ["worker"] });
+      return res;
     },
   },
   {
@@ -584,13 +761,15 @@ const SUBMISSIONS = [
       required: ["question"],
     },
     async execute(args, { service, binding }) {
-      return addIntent(service.pctx, {
+      const res = await addIntent(service.pctx, {
         projectId: binding.session.project_id,
         question: String(args?.question ?? ""),
         priority: Number(args?.priority ?? 9),
         successCriteria: String(args?.success_criteria ?? ""),
         actor: binding.session.actor,
       });
+      service.scheduler?.kick?.("add_intent", { projectId: binding.session.project_id, roles: ["worker"] });
+      return res;
     },
   },
   {
@@ -1089,141 +1268,147 @@ const SUBMISSIONS = [
       required: ["url"],
     },
     async execute(args, { service, exec, binding }) {
-      const projectId = binding.session.project_id;
-      const rawUrl = typeof args?.url === "string" ? args.url.trim() : "";
-      let parsed;
-      try { parsed = new URL(rawUrl); } catch { parsed = null; }
-      if (!parsed || (parsed.protocol !== "http:" && parsed.protocol !== "https:")) {
-        return { code: "BAD_REQUEST", message: "url 必须是 http/https 完整地址" };
+      return executeSingleHttpRequest(args, { service, exec, binding });
+    },
+  },
+  {
+    name: "http_batch_probe",
+    roles: ["worker", "verifier"],
+    requiresAttempt: false,
+    description:
+      "在同一回合内并发执行最多 12 条受控 HTTP 探测（目录/端点存在性检查、Payload 变体对比、匿名/低权/高权对照组验证），"
+      + "显著减少 LLM 串行往返。所有请求 URL 均在进入执行前统一经网关范围校验；每条子请求独立落盘为不可变证据并分配独立 capture_id，"
+      + "返回精简对照摘要表（需完整响应体时再按 capture_id 调 read_evidence_slice）。",
+    parameters: {
+      type: "object",
+      properties: {
+        requests: {
+          type: "array",
+          description: "1..12 条待探测请求（每条至少含 url，可附 label/method/headers/body/credential_id）",
+          items: {
+            type: "object",
+            properties: {
+              label: { type: "string", description: "可选对照标签（如 anon / admin / payload-1）" },
+              url: { type: "string", description: "完整 http/https URL（必须在授权范围内）" },
+              method: { type: "string", description: "HTTP 方法，默认 GET" },
+              headers: { type: "object", description: "请求头键值（字符串）" },
+              body: { type: "string", description: "请求体（非 GET/HEAD）" },
+              credential_id: { type: "string", description: "可选：覆盖批次默认的共享凭据池 ID" },
+            },
+            required: ["url"],
+          },
+        },
+        credential_id: { type: "string", description: "可选：批次默认共享凭据池 ID（子项可单独覆盖）" },
+        concurrency: { type: "integer", description: "并发度（1..4，默认 4）" },
+        timeout_ms: { type: "integer", description: "单条请求超时毫秒（1000..30000，默认 12000）" },
+        max_bytes: { type: "integer", description: "单条保留的响应体字节上限（1024..1048576，默认 262144）" },
+        preview_bytes: { type: "integer", description: "单条内联预览字节数（0..512，默认 256；0=不内联）" },
+      },
+      required: ["requests"],
+    },
+    async execute(args, { service, exec, binding }) {
+      const items = Array.isArray(args?.requests) ? args.requests : [];
+      if (items.length === 0) {
+        return { code: "BAD_REQUEST", message: "requests 必须包含至少 1 条请求" };
       }
-      const method = String(args?.method ?? "GET").toUpperCase();
-      if (!["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"].includes(method)) {
-        return { code: "BAD_REQUEST", message: `不支持的 HTTP 方法：${method}` };
+      if (items.length > 12) {
+        return { code: "BAD_REQUEST", message: `单次 http_batch_probe 最多 12 条请求（收到 ${items.length} 条）` };
       }
-      const headers = {};
-      let usedCredentialId = null;
-      if (typeof args?.credential_id === "string" && args.credential_id.trim() !== "") {
-        const resolved = await resolveCredentialHeaders(service.pctx, {
-          projectId,
-          credentialId: args.credential_id.trim(),
-          targetUrl: parsed.href,
-        });
-        Object.assign(headers, resolved.headers);
-        usedCredentialId = resolved.credential.id;
-      }
-      if (args?.headers && typeof args.headers === "object" && !Array.isArray(args.headers)) {
-        for (const [key, value] of Object.entries(args.headers)) {
-          if (typeof value === "string" && key.trim() !== "") headers[key] = value;
-        }
-      }
-      if (headers["user-agent"] === undefined && headers["User-Agent"] === undefined) {
-        headers["user-agent"] = "Sorne/0.2 (+authorized-test)";
-      }
-      const timeoutMs = Math.min(60_000, Math.max(1_000, Number(args?.timeout_ms) || 15_000));
-      const maxBytes = Math.min(1_048_576, Math.max(1_024, Number(args?.max_bytes) || 262_144));
-      // 预览是「上下文成本」而不是「证据」：默认只内联 512 字节，正文按 capture_id 分段读。
-      // 曾经固定内联 8192 字节——一次 232 调的 run 光预览就 1.8MB，而同一批字节早已作为
-      // blob 落盘，等于对同一份内容重复付 token。
-      // 边界：缺省/非法 → 512；显式 0 → 不内联；超过 8192 截到 8192。
+      const concurrency = Math.min(4, Math.max(1, Math.trunc(Number(args?.concurrency) || 4)));
+      const defaultTimeoutMs = Math.min(30_000, Math.max(1_000, Math.trunc(Number(args?.timeout_ms) || 12_000)));
+      const maxBytes = Math.min(1_048_576, Math.max(1_024, Math.trunc(Number(args?.max_bytes) || 262_144)));
       const rawPreview = args?.preview_bytes;
       const previewBytes = rawPreview === undefined || rawPreview === null || rawPreview === ""
-        ? 512
+        ? 256
         : Number.isFinite(Number(rawPreview))
-          ? Math.min(8_192, Math.max(0, Math.trunc(Number(rawPreview))))
-          : 512;
-      const requestBody = method === "GET" || method === "HEAD" || args?.body === undefined || args?.body === null
-        ? undefined
-        : String(args.body);
+          ? Math.min(512, Math.max(0, Math.trunc(Number(rawPreview))))
+          : 256;
+      const baseToolCallId = service.pendingOf?.(exec)?.toolCallId
+        ?? `tc-batch-${binding.runId ?? "adhoc"}-${Date.now()}-${randomBytes(4).toString("hex")}`;
+      const results = new Array(items.length);
+      let cursor = 0;
 
-      let response;
-      try {
-        response = await fetch(parsed.href, {
-          method,
-          headers,
-          ...(requestBody === undefined ? {} : { body: requestBody }),
-          redirect: "manual",
-          signal: AbortSignal.timeout(timeoutMs),
-        });
-      } catch (error) {
-        const cause = error?.cause ? `${error.cause.code ?? ""}${error.cause.code ? ": " : ""}${error.cause.message ?? ""}` : "";
-        const wrapped = new Error(`HTTP 请求失败：${error?.message ?? String(error)}${cause ? `（${cause}）` : ""}`);
-        wrapped.code = "target_error";
-        throw wrapped;
-      }
-      const full = Buffer.from(await response.arrayBuffer());
-      const truncated = full.length > maxBytes;
-      const bytes = truncated ? full.subarray(0, maxBytes) : full;
-      const sha256 = createHash("sha256").update(bytes).digest("hex");
-      const blob = await storeBlob(service.pctx, {
-        projectId,
-        bytes,
-        representation: "raw_body",
-        sourceKind: "tool_gateway",
-        actor: binding.session.actor,
-      });
-      const responseHeaders = {};
-      for (const [key, value] of [...response.headers].slice(0, 60)) responseHeaders[key] = value;
-      // 响应头（含 Set-Cookie）随采集落库：否则跨运行的台账/弱点匹配看不到 cookie 证据。
-      const safeRequestHeaders = usedCredentialId
-        ? Object.fromEntries(Object.entries(headers).map(([k, v]) =>
-          /^(cookie|authorization)$/i.test(k) ? [k, `[credential:${usedCredentialId}]`] : [k, v],
-        ))
-        : headers;
-      const headersRecord = Buffer.from(JSON.stringify({
-        request: { method, url: parsed.href, headers: safeRequestHeaders, ...(usedCredentialId ? { credential_id: usedCredentialId } : {}) },
-        response: { status: response.status, status_text: response.statusText, headers: responseHeaders },
-      }, null, 2), "utf8");
-      const headersBlob = await storeBlob(service.pctx, {
-        projectId,
-        bytes: headersRecord,
-        representation: "exchange_record",
-        sourceKind: "tool_gateway",
-        actor: binding.session.actor,
-      });
-      let captureId = null;
-      let captureError = null;
-      const toolCallId = service.pendingOf?.(exec)?.toolCallId ?? null;
-      if (toolCallId) {
-        try {
-          const capture = await registerCapture(service.pctx, {
-            project_id: projectId,
-            tool_call_id: toolCallId,
-            attempt_id: binding.attemptId,
-            request_url_exact: parsed.href,
-            method,
-            observed_at: new Date().toISOString(),
-            response_body_blob: blob.blob_id ?? blob.id,
-            response_headers_ref: headersBlob.blob_id ?? headersBlob.id,
-            source_kind: "tool_gateway",
-          }, { actor: binding.session.actor });
-          captureId = capture.capture_id;
-        } catch (error) {
-          captureError = String(error?.message ?? error).slice(0, 300);
+      const worker = async () => {
+        while (true) {
+          if (exec?.signal?.aborted) {
+            throw exec.signal.reason ?? new Error("http_batch_probe aborted");
+          }
+          const idx = cursor++;
+          if (idx >= items.length) return;
+          const item = items[idx];
+          const label = typeof item?.label === "string" && item.label.trim() ? item.label.trim() : null;
+          if (!item || typeof item !== "object" || Array.isArray(item)) {
+            results[idx] = { index: idx, label, ok: false, error: "BAD_REQUEST: 请求项必须是对象" };
+            continue;
+          }
+          const itemArgs = {
+            url: item.url,
+            method: item.method ?? "GET",
+            headers: item.headers,
+            body: item.body,
+            credential_id: item.credential_id !== undefined ? item.credential_id : args?.credential_id,
+            timeout_ms: defaultTimeoutMs,
+            max_bytes: maxBytes,
+            preview_bytes: previewBytes,
+          };
+          try {
+            const res = await executeSingleHttpRequest(itemArgs, {
+              service,
+              exec,
+              binding,
+              toolCallIdOverride: `${baseToolCallId}:batch-${idx}`,
+              defaultTimeoutMs,
+              maxTimeoutMs: 30_000,
+              defaultPreviewBytes: previewBytes,
+              maxPreviewBytes: 512,
+            });
+            if (res?.code) {
+              results[idx] = {
+                index: idx,
+                label,
+                url: typeof item.url === "string" ? item.url : "",
+                method: String(item.method ?? "GET").toUpperCase(),
+                ok: false,
+                error: `${res.code}: ${res.message ?? ""}`,
+              };
+            } else {
+              results[idx] = {
+                index: idx,
+                label,
+                ok: true,
+                url: res.url,
+                method: res.method,
+                status: res.status,
+                content_type: res.headers?.["content-type"] ?? null,
+                bytes: res.bytes,
+                sha256_short: res.sha256.slice(0, 12),
+                capture_id: res.capture_id,
+                redirect_location: res.redirect_location,
+                body_preview: res.body_preview,
+              };
+            }
+          } catch (error) {
+            if (exec?.signal?.aborted) throw error;
+            results[idx] = {
+              index: idx,
+              label,
+              url: typeof item.url === "string" ? item.url : "",
+              method: String(item.method ?? "GET").toUpperCase(),
+              ok: false,
+              error: String(error?.message ?? error).slice(0, 240),
+            };
+          }
         }
-      }
-      const contentType = response.headers.get("content-type") ?? "";
-      const textLike = /text\/|json|xml|javascript|x-www-form-urlencoded/i.test(contentType);
-      const previewText = textLike && previewBytes > 0 ? bytes.toString("utf8").slice(0, previewBytes) : null;
+      };
+
+      const poolSize = Math.min(concurrency, items.length);
+      await Promise.all(Array.from({ length: poolSize }, () => worker()));
+      const succeeded = results.filter((r) => r?.ok).length;
       return {
-        url: parsed.href,
-        method,
-        status: response.status,
-        status_text: response.statusText,
-        headers: responseHeaders,
-        bytes: bytes.length,
-        truncated,
-        sha256,
-        blob_id: blob.blob_id ?? blob.id ?? null,
-        response_headers_blob: headersBlob.blob_id ?? headersBlob.id ?? null,
-        capture_id: captureId,
-        capture_error: captureError,
-        body_preview: previewText,
-        // 指针：预览之外的正文一律按编号取，不再重复内联。
-        body_preview_truncated: textLike && previewBytes < bytes.length,
-        body_read_hint: captureId
-          ? `全文用 read_evidence_slice(target_id="${captureId}", byte_offset=…, byte_length=…) 分段读取（共 ${bytes.length} 字节）；或 read_blob(sha256="${sha256.slice(0, 12)}…")`
-          : "capture 未登记，正文仅存于 blob；用 read_blob 按 sha256 读取",
-        redirect_location: response.headers.get("location"),
+        total: items.length,
+        succeeded,
+        failed: items.length - succeeded,
+        results,
       };
     },
   },
@@ -1402,7 +1587,7 @@ const RECORDING = [
       required: ["kind", "note"],
     },
     async execute(args, { service, binding, exec }) {
-      return reportProgress(service.pctx, {
+      const res = await reportProgress(service.pctx, {
         session: binding.session,
         attemptId: binding.attemptId,
         kind: args?.kind,
@@ -1414,6 +1599,8 @@ const RECORDING = [
         // 否则永远报「仍有 1 个 running（就是 report_progress 本身）」而无法完成。
         selfToolCallId: service.pendingOf?.(exec)?.toolCallId ?? null,
       });
+      service.scheduler?.kick?.("report_progress", { projectId: binding.session.project_id, roles: ["planner"] });
+      return res;
     },
   },
 ];
@@ -1644,10 +1831,9 @@ const READ_RECORD = [
     async execute(args, { service, binding }) {
       const id = String(args?.id || "");
       const raw = await service.domain.getRecord({ projectId: binding.session.project_id, id });
-      // reporter 的职责就是「按原始材料写报告」，截断会直接导致报告失真——它的默认
-      // 必须是全文。其余角色默认摘要：正文可用 view="full" 或证据编号按需取。
+      // reporter 与 verifier 的职责分别是「按原始材料写报告」与「独立重放 PoC」，截断会导致信息丢失——默认全文。
       const role = binding.session.role;
-      const fallbackView = role === "reporter" ? "full" : "summary";
+      const fallbackView = role === "reporter" || role === "verifier" ? "full" : "summary";
       const view = args?.view === "full" ? "full" : args?.view === "summary" ? "summary" : fallbackView;
       let value = raw;
       if (view === "summary") {
@@ -1785,7 +1971,7 @@ const VERIFIER_TOOLS = [
       const checks = hasEvidenceReviewed
         ? rawChecks
         : [{ name: "evidence_reviewed", passed: true, note: "独立复验已审阅证据清单" }, ...rawChecks];
-      return submitVerificationResult(service.pctx, {
+      const res = await submitVerificationResult(service.pctx, {
         session: binding.session,
         input: {
           job_id: job.id,
@@ -1805,6 +1991,8 @@ const VERIFIER_TOOLS = [
           overturn: args?.outcome === "falsified",
         },
       });
+      service.scheduler?.kick?.("verification_result", { projectId: binding.session.project_id, roles: ["reporter", "planner"] });
+      return res;
     },
   },
 ];

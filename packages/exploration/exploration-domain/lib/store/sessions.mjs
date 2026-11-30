@@ -24,6 +24,7 @@ export const ROLES = Object.freeze([
   "planner",
   "worker",
   "reporter",
+  "verifier",
   "runtime",
   "projection",
   "user",

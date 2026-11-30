@@ -142,6 +142,9 @@ export async function projectFeed(pctx, { projectId, limit = 200, now = null } =
     const created = [];
     let skipped = 0;
     let maxCommit = cursor;
+    let nextSeq = db
+      .prepare("SELECT COALESCE(MAX(feed_seq), 0) + 1 AS n FROM feed_entries WHERE channel_id = ?")
+      .get(channelId).n;
     for (const event of events) {
       maxCommit = Math.max(maxCommit, event.commit_seq);
       const payload = parseJson(event.payload, {});
@@ -157,12 +160,11 @@ export async function projectFeed(pctx, { projectId, limit = 200, now = null } =
       const kind = kindForEvent(event.event_type);
       const revision = 1;
       const id = entryIdFor(channelId, SOURCE_NAMESPACE, event.event_id, kind, revision);
-      const exists = db.prepare("SELECT * FROM feed_entries WHERE id = ?").get(id);
+      const exists = db.prepare("SELECT 1 AS hit FROM feed_entries WHERE id = ?").get(id);
       if (exists) { skipped += 1; continue; }
 
-      const nextSeqRow = db
-        .prepare("SELECT COALESCE(MAX(feed_seq), 0) + 1 AS n FROM feed_entries WHERE channel_id = ?")
-        .get(channelId);
+      const feedSeq = nextSeq;
+      nextSeq += 1;
       // 卡片自包含：message.received 的载荷只有 message_id，正文在 messages 表；
       // 投影是读模型，允许在投影时补齐展示所需字段（业务真值仍在 messages）。
       if (event.event_type === "message.received" && typeof payload.message_id === "string") {
@@ -183,7 +185,7 @@ export async function projectFeed(pctx, { projectId, limit = 200, now = null } =
            source_namespace, source_id, source_revision, occurred_at, recorded_at, payload, replaces_id)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)`,
       ).run(
-        id, channelId, projectId, nextSeqRow.n, kind, authorRole, authorActor,
+        id, channelId, projectId, feedSeq, kind, authorRole, authorActor,
         SOURCE_NAMESPACE, event.event_id, revision, event.created_at, ts, JSON.stringify(payload),
       );
 
@@ -194,7 +196,23 @@ export async function projectFeed(pctx, { projectId, limit = 200, now = null } =
           "INSERT OR IGNORE INTO feed_entry_links (entry_id, project_id, ref_kind, ref_id) VALUES (?, ?, ?, ?)",
         ).run(id, projectId, refKind, subjectId);
       }
-      created.push(viewEntry(db.prepare("SELECT * FROM feed_entries WHERE id = ?").get(id)));
+      created.push({
+        id,
+        channel_id: channelId,
+        project_id: projectId,
+        feed_seq: feedSeq,
+        kind,
+        author_role: authorRole,
+        author_actor_id: authorActor,
+        source_namespace: SOURCE_NAMESPACE,
+        source_id: event.event_id,
+        source_revision: revision,
+        occurred_at: event.created_at,
+        recorded_at: ts,
+        payload,
+        replaces_id: null,
+        important: IMPORTANT_KINDS.has(kind),
+      });
     }
 
     // 游标推进与卡片写入同一事务（§8.4）：任何一步失败整体回滚。

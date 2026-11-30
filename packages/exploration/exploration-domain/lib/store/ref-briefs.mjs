@@ -210,8 +210,8 @@ export function listUnanchoredAssets(db, { projectId, limit = 12 } = {}) {
          FROM assets a
         WHERE a.project_id = ? AND a.merged_into IS NULL
           AND NOT EXISTS (
-            SELECT 1 FROM intents i, json_each(i.target_asset_ids) t
-             WHERE i.project_id = a.project_id AND t.value = a.id)
+            SELECT 1 FROM intent_target_assets ita
+             WHERE ita.project_id = a.project_id AND ita.asset_id = a.id)
         ORDER BY a.created_seq`,
     ).all(projectId);
   } catch {

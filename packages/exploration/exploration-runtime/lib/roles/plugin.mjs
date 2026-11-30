@@ -41,13 +41,34 @@ const SUBAGENT_TOOLS = Object.freeze([
 function renderRunContextSection(service, agent) {
   const context = service.runContextOf?.(agent);
   if (context === undefined) return "";
-  const memoryText = renderWorkingMemoryText(service, context.runId);
-  // 顺序：**约束/提示最先**（安全红线先于任务）、然后是本次意图、待办、轨迹。
-  // 约束在各角色 system 里都能看到——此前只躺在 project_constraints 表里，
-  // 模型必须自己想到 read_steering 才看得到（ARTEX worker.go:398 每轮注入）。
-  return [context.policyBlock, context.intentBlock, context.todos, memoryText]
+  // 静态系统段只放单次 run 内恒定不变的内容（约束/提示、本次意图、跨唤醒待办）：
+  // 绝不混入每步变化的 workingMemory，确保 LLM Prefix KV Cache 100% 稳定命中。
+  return [context.policyBlock, context.intentBlock, context.todos]
     .filter((part) => typeof part === "string" && part.trim() !== "")
     .join("\n\n");
+}
+
+/**
+ * 动态工作记忆快照（MemWalker §3.3）：走 systemPrompt.context() 进入历史尾部，
+ * 仅在长 run（≥6 条）且跨 8 条步长或发生 Compaction（contentGeneration 变化）时刷新，
+ * 既保住 Prefix KV Cache，又避免短任务多余开销与长任务 Compaction 后失忆。
+ */
+const wmSnapshotCache = new WeakMap(); // agent -> { bucket, generation, text }
+function renderDynamicWorkingMemory(service, agent) {
+  const context = service.runContextOf?.(agent);
+  if (context === undefined || !context.runId) return "";
+  const entries = service.workingMemoryOf?.(context.runId) ?? [];
+  const totalCount = service.workingMemoryCountOf?.(context.runId) ?? entries.length;
+  if (totalCount < 6 || entries.length === 0) return "";
+  const generation = agent?.session?.surface?.contentGeneration ?? 0;
+  const bucket = Math.floor(totalCount / 8);
+  const cached = wmSnapshotCache.get(agent);
+  if (cached && cached.bucket === bucket && cached.generation === generation) {
+    return cached.text;
+  }
+  const text = renderWorkingMemoryText(service, context.runId);
+  wmSnapshotCache.set(agent, { bucket, generation, text });
+  return text;
 }
 
 /**
@@ -104,6 +125,13 @@ export function makeRolePlugin({ role }) {
         interpolate: false,
         text: (assemblyContext) => renderRunContextSection(service, assemblyContext?.agent),
       });
+      const disposeWorkingMemory = typeof ctx.systemPrompt.context === "function"
+        ? ctx.systemPrompt.context({
+            name: "exploration:working-memory",
+            order: 200,
+            text: (assemblyContext) => renderDynamicWorkingMemory(service, assemblyContext?.agent),
+          })
+        : undefined;
       // 角色工具目录 + 作用域收紧（restrict 要求 scoped ctx；预设激活作用域即 scope）。
       const disposeTools = registerBusinessTools(ctx, service, { role });
       const disposeNetwork = service.restrictNetworkTools(ctx);
@@ -117,6 +145,7 @@ export function makeRolePlugin({ role }) {
       return () => {
         disposePrompt();
         disposeRunContext();
+        disposeWorkingMemory?.();
         disposeTools();
         disposeNetwork();
         disposeSubagent?.();

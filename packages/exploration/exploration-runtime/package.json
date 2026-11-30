@@ -20,6 +20,7 @@
     "./role-planner": "./lib/roles/planner.mjs",
     "./role-worker": "./lib/roles/worker.mjs",
     "./role-reporter": "./lib/roles/reporter.mjs",
+    "./role-verifier": "./lib/roles/verifier.mjs",
     "./package.json": "./package.json"
   },
   "files": [

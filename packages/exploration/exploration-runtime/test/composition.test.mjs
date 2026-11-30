@@ -23,7 +23,14 @@ import { makeTempDir, removeTempDir } from "./helpers.mjs";
 
 const PROFILE_CONFIG = fileURLToPath(new URL("./profile/cordis.patch.yml", import.meta.url));
 
-const PRESET_IDS = ["exploration-main", "exploration-goals", "exploration-planner", "exploration-worker", "exploration-reporter"];
+const PRESET_IDS = [
+  "exploration-main",
+  "exploration-goals",
+  "exploration-planner",
+  "exploration-worker",
+  "exploration-reporter",
+  "exploration-verifier",
+];
 
 /** 期望的每角色工具目录（Sorne 角色文件已接线集合，见 lib/roles/entries.mjs roles）。 */
 const EXPECTED_ROLE_TOOLS = {
@@ -55,7 +62,7 @@ const EXPECTED_ROLE_TOOLS = {
     "read_evidence_slice", "bookmark_save", "bookmark_read", "read_blob",
     "read_asset_tree", "read_asset",
     "submit_findings", "propose_endpoint_template", "save_check_record",
-    "save_extraction_batch", "report_progress", "http_request", "read_steering",
+    "save_extraction_batch", "report_progress", "http_request", "http_batch_probe", "read_steering",
     "save_credential", "list_credentials", "mark_credential_status",
   ],
   reporter: [
@@ -63,6 +70,12 @@ const EXPECTED_ROLE_TOOLS = {
     "read_evidence_slice", "bookmark_save", "bookmark_read",
     "read_asset_tree", "read_asset",
     "submit_report", "list_credentials",
+  ],
+  verifier: [
+    "read_record", "read_open", "read_children", "read_search", "read_follow", "read_parent",
+    "read_evidence_slice", "bookmark_save", "bookmark_read", "read_blob",
+    "read_asset_tree", "read_asset",
+    "http_request", "http_batch_probe", "list_credentials", "mark_credential_status", "submit_verification_result",
   ],
 };
 
